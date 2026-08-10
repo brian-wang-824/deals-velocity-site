@@ -5,6 +5,7 @@ const copies = [
   ["src/index.html", "dist/index.html"],
   ["public/app.js", "dist/app.js"],
   ["public/notifications.js", "dist/notifications.js"],
+  ["public/feature-loader.js", "dist/feature-loader.js"],
   ["public/service-worker.js", "dist/service-worker.js"],
   ["public/favicon.svg", "dist/favicon.svg"],
   ["public/favicon.ico", "dist/favicon.ico"],
@@ -24,6 +25,50 @@ const dataEnvironmentFields = [
   ["SUPABASE_DATA_SNAPSHOT_BASE_URL", "snapshotBaseUrl"],
   ["SUPABASE_PUBLISHABLE_KEY", "publishableKey"],
 ];
+
+function compareNames(left, right) {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
+function discoverFeatureEntries(featuresDirectory) {
+  if (!fs.existsSync(featuresDirectory)) return [];
+  if (!fs.statSync(featuresDirectory).isDirectory()) {
+    throw new Error("Feature asset source must be a directory: public/features");
+  }
+
+  return fs.readdirSync(featuresDirectory, { withFileTypes: true })
+    .filter((entry) => (
+      entry.isFile() &&
+      entry.name.endsWith(".js") &&
+      !entry.name.endsWith(".test.js") &&
+      !entry.name.endsWith(".map")
+    ))
+    .map((entry) => entry.name)
+    .sort(compareNames)
+    .map((fileName) => `/features/${fileName}`);
+}
+
+function buildFeatureAssets(root, dist) {
+  const source = path.join(root, "public", "features");
+  const target = path.join(dist, "features");
+  const entries = discoverFeatureEntries(source);
+
+  fs.mkdirSync(dist, { recursive: true });
+  if (fs.existsSync(target)) {
+    fs.rmSync(target, { recursive: true, force: true });
+  }
+  if (fs.existsSync(source)) {
+    fs.cpSync(source, target, { recursive: true });
+  }
+
+  fs.writeFileSync(
+    path.join(dist, "feature-manifest.js"),
+    `window.DEALS_VELOCITY_FEATURES = Object.freeze(${JSON.stringify(entries)});\n`,
+  );
+  return entries;
+}
 
 function readDataConfig(env = process.env) {
   const dataConfig = Object.fromEntries(dataEnvironmentFields.map(([environmentName, configName]) => (
@@ -71,6 +116,8 @@ function buildAssets(options = {}) {
     fs.copyFileSync(source, target);
   }
 
+  buildFeatureAssets(root, dist);
+
   const notificationConfig = {
     edgeFunctionUrl: env.SUPABASE_NOTIFICATION_FUNCTION_URL || "",
     vapidPublicKey: env.VAPID_PUBLIC_KEY || "",
@@ -88,4 +135,9 @@ function buildAssets(options = {}) {
 
 if (require.main === module) buildAssets();
 
-module.exports = { buildAssets, readDataConfig };
+module.exports = {
+  buildAssets,
+  buildFeatureAssets,
+  discoverFeatureEntries,
+  readDataConfig,
+};

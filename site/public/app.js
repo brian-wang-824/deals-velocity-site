@@ -3,6 +3,7 @@ const PAGE_SIZE = 25;
 const POLL_FOR_NEW_DATA_MS = 60000; // check the small publication pointer every minute
 const PUBLISHED_DATA_REQUEST_TIMEOUT_MS = 15000;
 const MAX_PUBLISHED_DEALS = 1000;
+const FEATURE_VIEW_OWNER_PATTERN = /^[a-z][a-z0-9-]{0,39}$/;
 // Mirror the publisher's deal contract so a corrupted public object cannot replace valid UI state.
 const PUBLISHED_DEAL_FIELDS = [
   "comments",
@@ -51,6 +52,13 @@ let scrapedAtIso = null;
 let currentPage = 1;
 let countdownTimer = null;
 let publishedDealsLoader = null;
+let currentFeatureSnapshot = null;
+let activeFeatureViewOwner = null;
+let activeFeatureThreadIds = null;
+const featureSnapshotListeners = new Set();
+const featureViewOwnerListeners = new Set();
+const pendingFeatureViewOwnerNotifications = [];
+let dispatchingFeatureViewOwnerNotifications = false;
 
 const els = HAS_DOCUMENT
   ? {
@@ -66,9 +74,12 @@ const els = HAS_DOCUMENT
   : {};
 
 function escapeHtml(str) {
-  const div = document.createElement("div");
-  div.textContent = str == null ? "" : str;
-  return div.innerHTML;
+  return String(str == null ? "" : str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function formatRelativeTime(iso) {
@@ -286,6 +297,9 @@ function applyFiltersAndSort() {
       (d) => d.title.toLowerCase().includes(q) || (d.store || "").toLowerCase().includes(q)
     );
   }
+  if (activeFeatureThreadIds !== null) {
+    filtered = filtered.filter((d) => activeFeatureThreadIds.has(d.thread_id));
+  }
   let sorted = [...filtered];
   if (sort === "discount") sorted = sortDealsByDiscount(filtered);
   else if (sort === "votes") sorted.sort((a, b) => b.votes - a.votes);
@@ -322,7 +336,7 @@ function renderDealCard(d) {
   const discount = formatDiscount(d.discount_percentage);
 
   return `
-    <article class="ticket">
+    <article class="ticket" data-thread-id="${escapeHtml(d.thread_id)}">
       ${renderDealHeat(d)}
       <div class="ticket-tear" aria-hidden="true"></div>
       <div class="ticket-photo">
@@ -480,6 +494,279 @@ function buildSnapshotUrl(baseUrl, snapshotPath) {
 
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isPlainObject(value) {
+  if (!isRecord(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype === null) return true;
+  if (!Object.prototype.hasOwnProperty.call(prototype, "constructor")) return false;
+  return typeof prototype.constructor === "function" && prototype.constructor.name === "Object";
+}
+
+function deepFreezeJson(value) {
+  if (value === null || typeof value !== "object") return value;
+
+  const pending = [value];
+  const visited = new Set();
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (visited.has(current)) continue;
+    visited.add(current);
+    Object.keys(current).forEach((key) => {
+      const child = current[key];
+      if (child !== null && typeof child === "object") pending.push(child);
+    });
+    Object.freeze(current);
+  }
+  return value;
+}
+
+function cloneJsonCompatible(value) {
+  if (value === null || typeof value !== "object") return value;
+
+  const rootClone = Array.isArray(value) ? new Array(value.length) : {};
+  const clones = new Map([[value, rootClone]]);
+  const pending = [{ source: value, target: rootClone }];
+
+  while (pending.length > 0) {
+    const pair = pending.pop();
+    Object.keys(pair.source).forEach((key) => {
+      const child = pair.source[key];
+      let childClone = child;
+      if (child !== null && typeof child === "object") {
+        if (clones.has(child)) {
+          throw new TypeError("Feature snapshot data must be acyclic JSON.");
+        }
+        childClone = Array.isArray(child) ? new Array(child.length) : {};
+        clones.set(child, childClone);
+        pending.push({ source: child, target: childClone });
+      }
+      Object.defineProperty(pair.target, key, {
+        configurable: true,
+        enumerable: true,
+        value: childClone,
+        writable: true,
+      });
+    });
+  }
+
+  return rootClone;
+}
+
+function createFeatureSnapshotDescriptor(snapshot, version) {
+  const clonedDeals = cloneJsonCompatible(snapshot.deals);
+  deepFreezeJson(clonedDeals);
+  return Object.freeze({
+    version,
+    scrapedAt: snapshot.scrapedAt,
+    deals: clonedDeals,
+  });
+}
+
+function reportFeatureError(context, error) {
+  try {
+    console.error(`Deals Velocity ${context} failed`, error);
+  } catch (_reportingError) {
+    // A broken console must not interrupt the application or future delivery.
+  }
+}
+
+function notifyFeatureListeners(listeners, value, context) {
+  Array.from(listeners).forEach((listener) => {
+    try {
+      listener(value);
+    } catch (error) {
+      reportFeatureError(context, error);
+    }
+  });
+}
+
+function queueFeatureViewOwnerNotification(ownerId) {
+  pendingFeatureViewOwnerNotifications.push({
+    listeners: Array.from(featureViewOwnerListeners),
+    ownerId,
+  });
+  if (dispatchingFeatureViewOwnerNotifications) return;
+
+  dispatchingFeatureViewOwnerNotifications = true;
+  try {
+    while (pendingFeatureViewOwnerNotifications.length > 0) {
+      const notification = pendingFeatureViewOwnerNotifications.shift();
+      notification.listeners.forEach((listener) => {
+        if (!featureViewOwnerListeners.has(listener)) return;
+        try {
+          listener(notification.ownerId);
+        } catch (error) {
+          reportFeatureError("view-owner listener", error);
+        }
+      });
+    }
+  } finally {
+    dispatchingFeatureViewOwnerNotifications = false;
+  }
+}
+
+function publishFeatureSnapshot(snapshot, publication) {
+  if (currentFeatureSnapshot && currentFeatureSnapshot.version === publication.version) return;
+
+  let descriptor;
+  try {
+    descriptor = createFeatureSnapshotDescriptor(snapshot, publication.version);
+  } catch (error) {
+    reportFeatureError("snapshot isolation", error);
+    return;
+  }
+
+  currentFeatureSnapshot = descriptor;
+  notifyFeatureListeners(featureSnapshotListeners, descriptor, "snapshot listener");
+}
+
+function subscribeFeatureSnapshots(listener) {
+  if (typeof listener !== "function") {
+    throw new TypeError("Snapshot listener must be a function.");
+  }
+
+  featureSnapshotListeners.add(listener);
+  if (currentFeatureSnapshot) {
+    try {
+      listener(currentFeatureSnapshot);
+    } catch (error) {
+      reportFeatureError("snapshot listener", error);
+    }
+  }
+
+  let subscribed = true;
+  return () => {
+    if (!subscribed) return;
+    subscribed = false;
+    featureSnapshotListeners.delete(listener);
+  };
+}
+
+function validateFeatureOwner(ownerId) {
+  if (typeof ownerId !== "string" || !FEATURE_VIEW_OWNER_PATTERN.test(ownerId)) {
+    throw new TypeError("Feature view owner is invalid.");
+  }
+}
+
+function normalizeFeatureThreadIds(threadIds) {
+  if (!Array.isArray(threadIds) && !(threadIds instanceof Set)) {
+    throw new TypeError("Visible thread IDs must be an array or Set.");
+  }
+
+  const values = Array.from(threadIds);
+  if (values.length > MAX_PUBLISHED_DEALS) {
+    throw new RangeError("Visible thread IDs exceed the supported limit.");
+  }
+
+  const normalized = new Set();
+  values.forEach((threadId) => {
+    if (
+      typeof threadId !== "string" ||
+      threadId.length === 0 ||
+      Array.from(threadId).length > 128
+    ) {
+      throw new TypeError("Visible thread ID is invalid.");
+    }
+    if (normalized.has(threadId)) {
+      throw new TypeError("Visible thread IDs must be unique.");
+    }
+    normalized.add(threadId);
+  });
+  return normalized;
+}
+
+function normalizeFeatureViewOptions(options) {
+  if (options === undefined) return { resetPage: false };
+  if (!isPlainObject(options)) {
+    throw new TypeError("Feature view options must be a plain object.");
+  }
+
+  const keys = Object.getOwnPropertyNames(options);
+  const symbolKeys = typeof Object.getOwnPropertySymbols === "function"
+    ? Object.getOwnPropertySymbols(options)
+    : [];
+  if (symbolKeys.length > 0 || keys.some((key) => key !== "resetPage")) {
+    throw new TypeError("Feature view options contain an unknown property.");
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(options, "resetPage") &&
+    typeof options.resetPage !== "boolean"
+  ) {
+    throw new TypeError("resetPage must be a Boolean.");
+  }
+  return { resetPage: options.resetPage === true };
+}
+
+function featureThreadIdsEqual(left, right) {
+  if (left === null || right === null || left.size !== right.size) return false;
+  for (const threadId of left) {
+    if (!right.has(threadId)) return false;
+  }
+  return true;
+}
+
+function setFeatureVisibleThreadIds(ownerId, threadIds, options) {
+  validateFeatureOwner(ownerId);
+  const normalizedThreadIds = normalizeFeatureThreadIds(threadIds);
+  const normalizedOptions = normalizeFeatureViewOptions(options);
+  const ownerChanged = activeFeatureViewOwner !== ownerId;
+
+  if (!ownerChanged && featureThreadIdsEqual(activeFeatureThreadIds, normalizedThreadIds)) return;
+
+  activeFeatureViewOwner = ownerId;
+  activeFeatureThreadIds = normalizedThreadIds;
+  if (ownerChanged || normalizedOptions.resetPage) currentPage = 1;
+  renderDeals();
+
+  if (ownerChanged) {
+    queueFeatureViewOwnerNotification(ownerId);
+  }
+}
+
+function clearFeatureVisibleThreadIds(ownerId) {
+  validateFeatureOwner(ownerId);
+  if (activeFeatureViewOwner !== ownerId) return;
+
+  activeFeatureViewOwner = null;
+  activeFeatureThreadIds = null;
+  currentPage = 1;
+  renderDeals();
+  queueFeatureViewOwnerNotification(null);
+}
+
+function subscribeFeatureViewOwner(listener) {
+  if (typeof listener !== "function") {
+    throw new TypeError("View-owner listener must be a function.");
+  }
+
+  featureViewOwnerListeners.add(listener);
+  try {
+    listener(activeFeatureViewOwner);
+  } catch (error) {
+    reportFeatureError("view-owner listener", error);
+  }
+
+  let subscribed = true;
+  return () => {
+    if (!subscribed) return;
+    subscribed = false;
+    featureViewOwnerListeners.delete(listener);
+  };
+}
+
+function installFeatureApi() {
+  if (!HAS_DOCUMENT || typeof window === "undefined") return null;
+  const api = Object.freeze({
+    subscribeSnapshots: subscribeFeatureSnapshots,
+    getCurrentSnapshot: () => currentFeatureSnapshot,
+    setVisibleThreadIds: setFeatureVisibleThreadIds,
+    clearVisibleThreadIds: clearFeatureVisibleThreadIds,
+    subscribeViewOwner: subscribeFeatureViewOwner,
+  });
+  window.DealsVelocityApp = api;
+  return api;
 }
 
 function hasPublishedDealFields(deal) {
@@ -699,12 +986,13 @@ function getPublishedDealsLoader() {
     publishedDealsLoader = createPublishedDealsLoader({
       config: dataConfig,
       fetchImpl: (url, options) => fetch(url, options),
-      onSnapshot: (snapshot) => {
+      onSnapshot: (snapshot, publication) => {
         // Validate the complete snapshot before swapping either piece of UI state.
         allDeals = snapshot.deals;
         scrapedAtIso = snapshot.scrapedAt;
         renderDeals();
         renderCountdown();
+        publishFeatureSnapshot(snapshot, publication);
       },
     });
   }
@@ -742,6 +1030,7 @@ async function loadDeals(options) {
 }
 
 if (HAS_DOCUMENT) {
+  installFeatureApi();
   els.search.addEventListener("input", () => {
     currentPage = 1;
     renderDeals();
@@ -775,7 +1064,13 @@ if (typeof module !== "undefined") {
     sortDealsByDiscount,
     buildSnapshotUrl,
     createPublishedDealsLoader,
+    createFeatureSnapshotDescriptor,
+    cloneJsonCompatible,
+    deepFreezeJson,
+    featureThreadIdsEqual,
     normalizeDataConfig,
+    normalizeFeatureThreadIds,
+    normalizeFeatureViewOptions,
     normalizePublication,
     normalizeSnapshot,
   };
