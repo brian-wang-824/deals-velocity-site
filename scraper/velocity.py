@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
+from .momentum import build_momentum_story
 from .scraper import _parse_price_to_float
 
 
@@ -129,6 +130,12 @@ def enrich_deals_with_velocity(
                 "lifetime_velocity": lifetime_velocity,
                 "vote_delta": vote_delta,
                 "velocity_label": _velocity_label(recent_velocity, lifetime_velocity),
+                "momentum_story": build_momentum_story(
+                    thread_id,
+                    current_votes,
+                    current_scraped_at,
+                    snapshots,
+                ),
             }
         )
 

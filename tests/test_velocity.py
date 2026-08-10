@@ -50,6 +50,10 @@ class TestEnrichDealsWithVelocity(unittest.TestCase):
         self.assertIsNone(enriched[0]["lifetime_velocity"])
         self.assertIsNone(enriched[0]["vote_delta"])
         self.assertIsNone(enriched[0]["velocity_label"])
+        self.assertEqual(
+            enriched[0]["momentum_story"],
+            {"sparkline_votes": [None] * 15 + [10]},
+        )
 
     def test_velocity_computed_between_two_snapshots(self):
         scraped_at = "2026-06-22T13:00:00Z"
@@ -129,6 +133,48 @@ class TestEnrichDealsWithVelocity(unittest.TestCase):
             [_deal("1", 12), _deal("2", 40)], scraped_at, snapshots
         )
         self.assertEqual([deal["thread_id"] for deal in enriched], ["2", "1"])
+
+    def test_momentum_story_uses_actual_observations_without_carrying_absence(self):
+        scraped_at = "2026-06-22T12:00:00Z"
+        snapshots = [
+            _snapshot("2026-06-22T04:15:00Z", **{"1": 8}),
+            _snapshot("2026-06-22T04:45:00Z", **{"2": 4}),
+            _snapshot("2026-06-22T05:15:00Z", **{"1": 11}),
+            _snapshot(scraped_at, **{"1": 13}),
+        ]
+        deal = enrich_deals_with_velocity([_deal("1", 13)], scraped_at, snapshots)[0]
+        self.assertEqual(
+            deal["momentum_story"],
+            {
+                "sparkline_votes": [
+                    8,
+                    None,
+                    11,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    13,
+                ]
+            },
+        )
+
+    def test_momentum_story_rejects_a_current_vote_mismatch(self):
+        scraped_at = "2026-06-22T12:00:00Z"
+        with self.assertRaisesRegex(ValueError, "current observation"):
+            enrich_deals_with_velocity(
+                [_deal("1", 11)],
+                scraped_at,
+                [_snapshot(scraped_at, **{"1": 10})],
+            )
 
 
 class TestComputeVelocityAndLabels(unittest.TestCase):

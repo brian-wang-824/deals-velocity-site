@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import {
+  MAX_JSON_BYTES,
   MAX_STATE_SNAPSHOTS,
   PublicationValidationError,
   RETENTION_BATCH_SIZE,
@@ -62,6 +63,16 @@ function validBody() {
   };
 }
 
+function momentumStory(finalVotes) {
+  return { sparkline_votes: Array(15).fill(null).concat(finalVotes) };
+}
+
+function validBodyWithMomentum() {
+  const body = validBody();
+  for (const item of body.snapshot.deals) item.momentum_story = momentumStory(item.votes);
+  return body;
+}
+
 assert.equal(isIsoUtc("2026-07-18T12:13:16.858412Z"), true);
 assert.equal(isIsoUtc("2026-07-18T12:13:16+00:00"), false);
 assert.equal(isIsoUtc("not-a-date"), false);
@@ -70,6 +81,77 @@ const validated = validatePublicationBody(validBody());
 assert.equal(validated.parentVersion, null);
 assert.equal(validated.snapshot.count, 2);
 assert.equal(validated.state.snapshots.length, 2);
+
+const validatedMomentum = validatePublicationBody(validBodyWithMomentum());
+assert.equal(validatedMomentum.snapshot.deals[0].momentum_story.sparkline_votes.length, 16);
+assert.equal(validatedMomentum.snapshot.deals[1].momentum_story.sparkline_votes[15], -1);
+
+const malformedMomentumCases = [
+  ["wrong object type", (body) => { body.snapshot.deals[0].momentum_story = []; }],
+  ["extra inner key", (body) => { body.snapshot.deals[0].momentum_story.debug = true; }],
+  ["missing sparkline_votes", (body) => { delete body.snapshot.deals[0].momentum_story.sparkline_votes; }],
+  ["wrong series type", (body) => { body.snapshot.deals[0].momentum_story.sparkline_votes = {}; }],
+  ["short series", (body) => { body.snapshot.deals[0].momentum_story.sparkline_votes.pop(); }],
+  ["noninteger entry", (body) => { body.snapshot.deals[0].momentum_story.sparkline_votes[0] = 1.5; }],
+  ["unsafe entry", (body) => {
+    body.snapshot.deals[0].momentum_story.sparkline_votes[0] = Number.MAX_SAFE_INTEGER + 1;
+  }],
+  ["wrong final vote", (body) => { body.snapshot.deals[0].momentum_story.sparkline_votes[15] = 999; }],
+];
+for (const [name, mutate] of malformedMomentumCases) {
+  const body = validBodyWithMomentum();
+  mutate(body);
+  assert.throws(
+    () => validatePublicationBody(body),
+    PublicationValidationError,
+    `Momentum validation must reject ${name}`,
+  );
+}
+
+const extraMomentumDealField = validBodyWithMomentum();
+extraMomentumDealField.snapshot.deals[0].unrelated = true;
+assert.throws(
+  () => validatePublicationBody(extraMomentumDealField),
+  /unexpected or missing fields/,
+);
+
+const maximumMomentumBody = validBody();
+maximumMomentumBody.snapshot.scraped_at = "2026-07-18T13:00:00Z";
+maximumMomentumBody.snapshot.deals = Array.from({ length: 1000 }, (_value, index) => {
+  const item = deal(String(index + 1), Number.MAX_SAFE_INTEGER);
+  item.momentum_story = {
+    sparkline_votes: Array.from({ length: 16 }, (_entry, bucket) => (
+      bucket % 4 === 0 ? null : Number.MAX_SAFE_INTEGER - bucket
+    )),
+  };
+  item.momentum_story.sparkline_votes[15] = item.votes;
+  return item;
+});
+maximumMomentumBody.snapshot.count = maximumMomentumBody.snapshot.deals.length;
+const maximumVotes = Object.fromEntries(
+  maximumMomentumBody.snapshot.deals.map((item) => [item.thread_id, item.votes]),
+);
+maximumMomentumBody.state = {
+  schema_version: 1,
+  snapshots: Array.from({ length: MAX_STATE_SNAPSHOTS }, (_value, index) => ({
+    scraped_at: index === MAX_STATE_SNAPSHOTS - 1
+      ? maximumMomentumBody.snapshot.scraped_at
+      : new Date(
+        Date.parse(maximumMomentumBody.snapshot.scraped_at)
+          - (MAX_STATE_SNAPSHOTS - index - 1) * 10 * 60 * 1000,
+      ).toISOString(),
+    votes: maximumVotes,
+  })),
+};
+validatePublicationBody(maximumMomentumBody);
+const maximumSnapshotBytes = utf8Bytes(canonicalJson(maximumMomentumBody.snapshot)).byteLength;
+const maximumStateBytes = utf8Bytes(canonicalJson(maximumMomentumBody.state)).byteLength;
+assert.ok(maximumSnapshotBytes < MAX_JSON_BYTES);
+assert.ok(maximumStateBytes < MAX_JSON_BYTES);
+assert.ok(maximumSnapshotBytes + maximumStateBytes < 3 * 1024 * 1024);
+console.log(
+  `Momentum maximum fixture: snapshot=${maximumSnapshotBytes} bytes, state=${maximumStateBytes} bytes`,
+);
 
 const duplicate = validBody();
 duplicate.snapshot.deals[1].thread_id = "101";

@@ -1,0 +1,219 @@
+.since-away[hidden] {
+  display: none !important;
+}
+
+.since-away {
+  margin-bottom: 1.15rem;
+  border: 1px solid var(--line, rgba(243, 234, 217, 0.14));
+  border-left: 4px solid var(--mint, #3fb88b);
+  border-radius: var(--radius-chip, 3px);
+  background: var(--ink-soft, #232327);
+  color: var(--paper, #f3ead9);
+  padding: 1rem;
+}
+
+.since-away-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.8rem 1.25rem;
+}
+
+.since-away-heading-group {
+  min-width: 0;
+}
+
+.since-away-heading {
+  margin: 0;
+  font-family: var(--font-display, sans-serif);
+  font-size: clamp(1.2rem, 2vw, 1.55rem);
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: 0.015em;
+}
+
+.since-away-scope,
+.since-away-summary {
+  margin: 0;
+  color: var(--chrome, #9aa0a6);
+}
+
+.since-away-scope {
+  margin-top: 0.35rem;
+  font-family: var(--font-ticket, monospace);
+  font-size: 0.7rem;
+  line-height: 1.4;
+  letter-spacing: 0.025em;
+}
+
+.since-away-summary {
+  margin-top: 0.9rem;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.since-away-header-actions,
+.since-away-counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.since-away-header-actions {
+  flex: none;
+  justify-content: flex-end;
+}
+
+.since-away-clear,
+.since-away-dismiss,
+.since-away-count {
+  min-height: 2.75rem;
+  border: 1px solid var(--control-line, #767b80);
+  border-radius: var(--radius-chip, 3px);
+  background: var(--ink, #1b1b1e);
+  color: var(--paper, #f3ead9);
+  font-family: var(--font-ticket, monospace);
+  font-size: 0.72rem;
+}
+
+.since-away-clear,
+.since-away-dismiss {
+  padding-inline: 0.75rem;
+}
+
+.since-away-dismiss {
+  color: var(--chrome, #9aa0a6);
+}
+
+.since-away-counts {
+  margin-top: 0.85rem;
+}
+
+.since-away-count {
+  padding: 0.55rem 0.72rem;
+}
+
+button.since-away-count,
+.since-away-clear,
+.since-away-dismiss {
+  cursor: pointer;
+}
+
+button.since-away-count:hover,
+.since-away-clear:hover,
+.since-away-dismiss:hover {
+  border-color: var(--paper, #f3ead9);
+}
+
+.since-away-count-active {
+  border-color: var(--mint, #3fb88b);
+  background: var(--mint, #3fb88b);
+  color: var(--ink, #1b1b1e);
+}
+
+.since-away-count-static {
+  display: inline-flex;
+  align-items: center;
+  border-color: var(--line, rgba(243, 234, 217, 0.14));
+  color: var(--chrome, #9aa0a6);
+}
+
+.since-away-movers {
+  margin-top: 1rem;
+  border-top: 1px solid var(--line, rgba(243, 234, 217, 0.14));
+  padding-top: 0.85rem;
+}
+
+.since-away-movers:empty {
+  display: none;
+}
+
+.since-away-movers-heading {
+  margin: 0 0 0.55rem;
+  color: var(--mustard, #f2a73b);
+  font-family: var(--font-ticket, monospace);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.055em;
+  text-transform: uppercase;
+}
+
+.since-away-movers-list {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  gap: 0.45rem;
+  list-style: none;
+}
+
+.since-away-mover {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  font-size: 0.84rem;
+  line-height: 1.35;
+}
+
+.since-away-mover-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.since-away-mover-gain {
+  flex: none;
+  color: var(--mint, #3fb88b);
+  font-family: var(--font-ticket, monospace);
+  font-size: 0.72rem;
+}
+
+@media (max-width: 39.99rem) {
+  .since-away-header,
+  .since-away-mover {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .since-away-header-actions {
+    justify-content: flex-start;
+  }
+
+  .since-away-mover {
+    gap: 0.2rem;
+  }
+
+  .since-away-mover-title {
+    overflow: visible;
+    white-space: normal;
+  }
+}
+
+@media (min-width: 120rem) {
+  .since-away {
+    padding: 1.25rem 1.35rem;
+  }
+
+  .since-away-summary,
+  .since-away-mover {
+    font-size: 1rem;
+  }
+}
+
+.tv-display .since-away-clear,
+.tv-display .since-away-dismiss,
+.tv-display .since-away-count {
+  min-height: 3rem;
+  font-size: 0.82rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .since-away *,
+  .since-away *::before,
+  .since-away *::after {
+    scroll-behavior: auto !important;
+  }
+}

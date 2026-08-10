@@ -55,16 +55,24 @@ function createLockManager() {
 function assertSavedInstallation(storage, expected) {
   const actual = JSON.parse(storage.get("deal-alert-installation-v1"));
   assert.equal(Number.isFinite(actual.validatedAt), true);
+  assert.deepEqual(
+    actual.radarRules,
+    expected.radarRules || { version: 1, rules: [] },
+    "the acknowledged private Radar projection is stored with the installation",
+  );
   const comparable = Object.assign({}, actual);
   delete comparable.validatedAt;
   delete comparable.intentToken;
-  assert.deepEqual(comparable, expected);
+  delete comparable.radarRules;
+  const expectedComparable = Object.assign({}, expected);
+  delete expectedComparable.radarRules;
+  assert.deepEqual(comparable, expectedComparable);
 }
 
 function createHarness(options = {}) {
   const storage = options.storage || new Map();
   const calls = [];
-  const counters = { subscribe: 0, unsubscribe: 0 };
+  const counters = { permission: 0, subscribe: 0, unsubscribe: 0 };
   const subscriptionState = options.subscriptionState || {};
   const originalEndpoint = options.subscriptionEndpoint || "https://push.test/original";
   if (options.installation) {
@@ -130,7 +138,10 @@ function createHarness(options = {}) {
   };
   const notification = {
     permission: options.permission || "granted",
-    async requestPermission() { return this.permission; },
+    async requestPermission() {
+      counters.permission += 1;
+      return this.permission;
+    },
   };
   const navigator = {
     maxTouchPoints: 0,
@@ -172,6 +183,8 @@ function createHarness(options = {}) {
     });
   };
 
+  const moduleObject = { exports: {} };
+
   vm.runInNewContext(source, {
     AbortController,
     Buffer,
@@ -187,6 +200,7 @@ function createHarness(options = {}) {
     },
     fetch,
     localStorage,
+    module: moduleObject,
     navigator,
     window,
   }, { filename: "notifications.js" });
@@ -195,6 +209,7 @@ function createHarness(options = {}) {
     calls,
     counters,
     elements,
+    helpers: moduleObject.exports,
     inputs,
     storage,
     currentSubscription: () => subscriptionState.current,
@@ -274,7 +289,11 @@ async function testDisableAlwaysCleansUpLocally() {
   assert.equal(harness.currentSubscription(), null);
   assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
   assert.equal(harness.inputs.every((input) => !input.checked), true);
-  assert.equal(harness.elements["notification-status"].textContent, "Notifications are off.");
+  assert.equal(
+    harness.elements["notification-status"].textContent,
+    "Alert change pending \u2014 your previous alert settings may still be active.",
+    "Disable must not claim remote alerts are off when cleanup was not acknowledged",
+  );
   assert.equal(harness.elements["notification-disable"].hidden, true);
 }
 
@@ -327,7 +346,11 @@ async function testSlowRemoteDisableDoesNotBlockLocalCleanup() {
 
   assert.equal(harness.currentSubscription(), null);
   assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
-  assert.equal(harness.elements["notification-status"].textContent, "Notifications are off.");
+  assert.equal(
+    harness.elements["notification-status"].textContent,
+    "Alert change pending \u2014 your previous alert settings may still be active.",
+    "local cleanup stays immediate without misreporting the pending remote cleanup",
+  );
   pendingDisable.resolve(response(401, {
     error: "This notification installation is no longer registered.",
     code: "stale_installation",
@@ -889,6 +912,509 @@ async function testTimedOutReconciliationReleasesNextSave() {
   assert.equal(harness.elements["notification-status"].textContent, "Notifications enabled for 1 heat level.");
 }
 
+function radarRule(keyword = "laptop", id = "11111111-1111-4111-8111-111111111111") {
+  return {
+    id,
+    keywords: [keyword],
+    stores: [],
+    excludeTerms: [],
+    maxSimplePriceCents: null,
+    minDiscountTenths: null,
+    notifyAt: ["hot"],
+  };
+}
+
+function radarEnvelope(rules = [radarRule()]) {
+  return { version: 1, rules };
+}
+
+function denseRadarEnvelope() {
+  return radarEnvelope(Array.from({ length: 5 }, (_, ruleIndex) => ({
+    id: `${ruleIndex + 1}0000000-0000-4000-8000-000000000000`,
+    keywords: Array.from({ length: 5 }, (_, termIndex) => `k${ruleIndex}${termIndex}`),
+    stores: Array.from({ length: 5 }, (_, termIndex) => `s${ruleIndex}${termIndex}`),
+    excludeTerms: Array.from({ length: 5 }, (_, termIndex) => `e${ruleIndex}${termIndex}`),
+    maxSimplePriceCents: null,
+    minDiscountTenths: null,
+    notifyAt: ["hot"],
+  })));
+}
+
+function radarEnvelopeAtBytes(measure, target) {
+  const envelope = denseRadarEnvelope();
+  const terms = [];
+  envelope.rules.forEach((entry) => {
+    [entry.keywords, entry.stores, entry.excludeTerms].forEach((list) => {
+      list.forEach((_term, index) => terms.push({ list, index }));
+    });
+  });
+  let measured = measure(envelope);
+  for (const term of terms) {
+    while (Array.from(term.list[term.index]).length < 40 && measured + 4 <= target) {
+      term.list[term.index] += "\uD83D\uDE00";
+      measured = measure(envelope);
+    }
+  }
+  for (const term of terms) {
+    while (Array.from(term.list[term.index]).length < 40 && measured < target) {
+      term.list[term.index] += "x";
+      measured = measure(envelope);
+    }
+  }
+  assert.equal(measured, target);
+  return envelope;
+}
+
+async function testRadarJsonbCompatibilityAndBoundaryValidation() {
+  const harness = createHarness({ hasSubscription: false });
+  for (const incompatible of ["nul\u0000term", "high\uD800", "low\uDC00"]) {
+    assert.throws(
+      () => harness.helpers.validateRadarRules(radarEnvelope([radarRule(incompatible)])),
+      /Invalid Deal Radar rule/,
+    );
+  }
+  const validPair = radarEnvelope([radarRule("valid \uD83D\uDE00 pair")]);
+  assert.deepEqual(harness.helpers.validateRadarRules(validPair), validPair);
+  const exact = radarEnvelopeAtBytes(harness.helpers.jsonbTextByteLength, 8192);
+  assert.deepEqual(harness.helpers.validateRadarRules(exact), exact);
+  const over = JSON.parse(JSON.stringify(exact));
+  outer: for (const entry of over.rules) {
+    for (const list of [entry.keywords, entry.stores, entry.excludeTerms]) {
+      const index = list.findIndex((term) => Array.from(term).length < 40);
+      if (index !== -1) {
+        list[index] += "x";
+        break outer;
+      }
+    }
+  }
+  assert.equal(harness.helpers.jsonbTextByteLength(over), 8193);
+  assert.throws(() => harness.helpers.validateRadarRules(over), /too large/i);
+}
+
+async function testTargetedOnlyEnrollmentUsesPublicAdapter() {
+  const harness = createHarness({ hasSubscription: false });
+  await flush();
+
+  const state = await harness.window.DealNotifications.saveRadarRules(
+    radarEnvelope(),
+    { allowPermissionPrompt: true },
+  );
+  await flush();
+
+  assert.equal(Object.isFrozen(harness.window.DealNotifications), true);
+  assert.equal(Object.isFrozen(state), true);
+  assert.equal(Object.isFrozen(state.desiredRadarRules), true);
+  assert.equal(harness.calls.length, 1);
+  assert.deepEqual(harness.calls[0].body.thresholds, []);
+  assert.deepEqual(harness.calls[0].body.radarRules, radarEnvelope());
+  assert.equal(state.syncStatus, "synced");
+  assert.equal(state.enrolled, true);
+  assert.deepEqual(state.desiredRadarRules, radarEnvelope());
+  assert.deepEqual(state.acknowledgedRadarRules, radarEnvelope());
+  const publicJson = JSON.stringify(state);
+  assert.equal(publicJson.includes("new-secret"), false);
+  assert.equal(publicJson.includes("push.test"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(state, "installationId"), false);
+}
+
+async function testRadarSaveWithoutPermissionPromptReturnsStableState() {
+  const harness = createHarness({ permission: "default", hasSubscription: false });
+  await flush();
+
+  const state = await harness.window.DealNotifications.saveRadarRules(
+    radarEnvelope(),
+    { allowPermissionPrompt: false },
+  );
+
+  assert.equal(harness.counters.permission, 0, "background reconciliation never prompts");
+  assert.equal(harness.calls.length, 0);
+  assert.equal(state.syncStatus, "error");
+  assert.equal(state.errorCode, "permission_required");
+  assert.deepEqual(state.desiredRadarRules, radarEnvelope());
+  assert.deepEqual(state.acknowledgedRadarRules, radarEnvelope([]));
+
+  const enrollmentHarness = createHarness({ permission: "granted" });
+  await flush();
+  const enrollmentState = await enrollmentHarness.window.DealNotifications.saveRadarRules(
+    radarEnvelope(),
+    { allowPermissionPrompt: false },
+  );
+  assert.equal(enrollmentHarness.calls.length, 0, "background work cannot create a new server installation");
+  assert.equal(enrollmentState.errorCode, "permission_required");
+}
+
+async function testMixedAndClearRadarPreferencesPreserveBroadThresholds() {
+  const harness = createHarness({
+    installation: {
+      installationId: "installation",
+      managementSecret: "secret",
+      thresholds: ["warming"],
+      radarRules: radarEnvelope([]),
+      validatedAt: Date.now(),
+    },
+  });
+  await flush();
+
+  await harness.window.DealNotifications.saveRadarRules(radarEnvelope(), { allowPermissionPrompt: false });
+  await harness.window.DealNotifications.saveRadarRules(radarEnvelope([]), { allowPermissionPrompt: false });
+  await flush();
+
+  assert.equal(harness.calls.length, 2);
+  assert.deepEqual(harness.calls.map((call) => call.body.thresholds), [["warming"], ["warming"]]);
+  assert.deepEqual(harness.calls[0].body.radarRules, radarEnvelope());
+  assert.deepEqual(harness.calls[1].body.radarRules, radarEnvelope([]));
+  assert.equal(harness.calls.every((call) => call.url.endsWith("/subscribe")), true);
+  assertSavedInstallation(harness.storage, {
+    installationId: "installation",
+    managementSecret: "secret",
+    thresholds: ["warming"],
+    radarRules: radarEnvelope([]),
+    endpoint: "https://push.test/original",
+  });
+}
+
+async function testFailedRadarEditPersistsDesiredAndLaterReconciles() {
+  const oldEnvelope = radarEnvelope([radarRule("laptop")]);
+  const nextEnvelope = radarEnvelope([radarRule("monitor")]);
+  const harness = createHarness({
+    installation: {
+      installationId: "installation",
+      managementSecret: "secret",
+      thresholds: ["warming"],
+      radarRules: oldEnvelope,
+      validatedAt: Date.now(),
+    },
+    async fetch(_call, number) {
+      return number === 1
+        ? response(500, { error: "temporary detail" })
+        : response(200, { installationId: "installation", managementSecret: null });
+    },
+  });
+  await flush();
+
+  const failed = await harness.window.DealNotifications.saveRadarRules(nextEnvelope, { allowPermissionPrompt: false });
+  assert.equal(failed.syncStatus, "error");
+  assert.equal(failed.errorCode, "sync_failed");
+  assert.deepEqual(failed.desiredRadarRules, nextEnvelope);
+  assert.deepEqual(failed.acknowledgedRadarRules, oldEnvelope);
+  const failedIntent = JSON.parse(harness.storage.get("deal-alert-notification-intent-v1"));
+  assert.deepEqual(failedIntent.radarRules, nextEnvelope, "desired Radar state is durable before the failed request");
+  assert.equal(failedIntent.retryable, true);
+
+  const reconciled = await harness.window.DealNotifications.saveRadarRules(nextEnvelope, { allowPermissionPrompt: false });
+  assert.equal(reconciled.syncStatus, "synced");
+  assert.deepEqual(reconciled.acknowledgedRadarRules, nextEnvelope);
+  assert.equal(harness.calls.length, 2);
+}
+
+async function testFailedRadarDeleteKeepsAcknowledgedRuleVisible() {
+  const first = radarRule("laptop");
+  const second = radarRule("monitor", "22222222-2222-4222-8222-222222222222");
+  const oldEnvelope = radarEnvelope([first, second]);
+  const desired = radarEnvelope([first]);
+  const harness = createHarness({
+    installation: {
+      installationId: "installation",
+      managementSecret: "secret",
+      thresholds: ["warming"],
+      radarRules: oldEnvelope,
+      validatedAt: Date.now(),
+    },
+    async fetch() { return response(500, { error: "delete failed" }); },
+  });
+  await flush();
+
+  const state = await harness.window.DealNotifications.saveRadarRules(desired, { allowPermissionPrompt: false });
+  assert.equal(state.syncStatus, "error");
+  assert.deepEqual(state.desiredRadarRules, desired);
+  assert.deepEqual(state.acknowledgedRadarRules, oldEnvelope);
+}
+
+async function testFailedFinalRadarClearWarnsAndPreservesLocalRules() {
+  const localRules = JSON.stringify({ schemaVersion: 1, activeRuleId: null, rules: [{ name: "private local rule" }] });
+  const storage = new Map([["deal-radar-v1", localRules]]);
+  const oldEnvelope = radarEnvelope();
+  const harness = createHarness({
+    storage,
+    installation: {
+      installationId: "installation",
+      managementSecret: "secret",
+      thresholds: [],
+      radarRules: oldEnvelope,
+      validatedAt: Date.now(),
+    },
+    async fetch(_call, number) {
+      return number <= 4
+        ? response(500, { error: "clear failed" })
+        : response(200, { ok: true });
+    },
+  });
+  await flush();
+
+  await harness.window.DealNotifications.saveRadarRules(radarEnvelope([]), { allowPermissionPrompt: false });
+  await flush();
+  const state = harness.window.DealNotifications.getPublicState();
+  assert.equal(state.syncStatus, "error");
+  assert.deepEqual(state.desiredRadarRules, radarEnvelope([]));
+  assert.deepEqual(state.acknowledgedRadarRules, oldEnvelope);
+  assert.equal(storage.get("deal-radar-v1"), localRules, "global cleanup never changes browser-local Radar rules");
+  assert.equal(
+    harness.elements["notification-status"].textContent,
+    "Alert change pending \u2014 your previous alert settings may still be active.",
+  );
+
+  await harness.window.DealNotifications.saveRadarRules(radarEnvelope([]), { allowPermissionPrompt: false });
+  await flush();
+  const failedRetry = harness.window.DealNotifications.getPublicState();
+  assert.equal(failedRetry.syncStatus, "error", "a failed cleanup retry can never be reported as synced");
+  assert.deepEqual(failedRetry.acknowledgedRadarRules, oldEnvelope);
+  const retryIntent = JSON.parse(storage.get("deal-alert-notification-intent-v1"));
+  assert.deepEqual(retryIntent.previousRadarRules, oldEnvelope, "replacement disable intents retain remote acknowledgement");
+
+  await harness.window.DealNotifications.saveRadarRules(radarEnvelope([]), { allowPermissionPrompt: false });
+  await flush();
+  const recovered = harness.window.DealNotifications.getPublicState();
+  assert.equal(recovered.syncStatus, "synced");
+  assert.deepEqual(recovered.acknowledgedRadarRules, radarEnvelope([]));
+  assert.equal(harness.calls.length, 5);
+}
+
+async function testFailedFinalRadarClearSurvivesRestartAndReconciles() {
+  const storage = new Map();
+  const subscriptionState = {};
+  const oldEnvelope = radarEnvelope();
+  const first = createHarness({
+    storage,
+    subscriptionState,
+    installation: {
+      installationId: "installation",
+      managementSecret: "secret",
+      thresholds: [],
+      radarRules: oldEnvelope,
+      validatedAt: Date.now(),
+    },
+    async fetch() { return response(500, { error: "clear failed" }); },
+  });
+  await flush();
+
+  await first.window.DealNotifications.saveRadarRules(radarEnvelope([]), { allowPermissionPrompt: false });
+  await flush();
+  await first.window.DealNotifications.saveRadarRules(radarEnvelope([]), { allowPermissionPrompt: false });
+  await flush();
+
+  const restarted = createHarness({ storage, subscriptionState });
+  const beforeReconciliation = restarted.window.DealNotifications.getPublicState();
+  assert.equal(beforeReconciliation.syncStatus, "error");
+  assert.deepEqual(beforeReconciliation.acknowledgedRadarRules, oldEnvelope);
+  await flush();
+  await flush();
+
+  const afterReconciliation = restarted.window.DealNotifications.getPublicState();
+  assert.equal(restarted.counters.permission, 0);
+  assert.equal(restarted.calls.length, 1);
+  assert.equal(restarted.calls[0].url.endsWith("/disable"), true);
+  assert.equal(afterReconciliation.syncStatus, "synced");
+  assert.deepEqual(afterReconciliation.acknowledgedRadarRules, radarEnvelope([]));
+}
+
+async function testFirstTargetedEnrollmentRetriesWithoutAnotherPrompt() {
+  const harness = createHarness({
+    hasSubscription: false,
+    async fetch(_call, number) {
+      return number === 1
+        ? response(500, { error: "temporary enrollment failure" })
+        : response(200, { installationId: "new-installation", managementSecret: "new-secret" });
+    },
+  });
+  await flush();
+
+  const failed = await harness.window.DealNotifications.saveRadarRules(
+    radarEnvelope(),
+    { allowPermissionPrompt: true },
+  );
+  assert.equal(failed.syncStatus, "error");
+  assert.equal(harness.calls.length, 1);
+  assert.equal(harness.counters.subscribe, 1);
+  assert.equal(harness.currentSubscription() !== null, true);
+
+  const recovered = await harness.window.DealNotifications.saveRadarRules(
+    radarEnvelope(),
+    { allowPermissionPrompt: false },
+  );
+  assert.equal(harness.calls.length, 2, "Retry reuses the authorized PushSubscription for enrollment");
+  assert.equal(harness.counters.permission, 0, "Retry never asks for permission again");
+  assert.equal(harness.counters.subscribe, 1, "Retry never creates a second PushSubscription");
+  assert.equal(harness.calls[1].body.installationId, null);
+  assert.equal(recovered.syncStatus, "synced");
+  assert.equal(recovered.enrolled, true);
+}
+
+async function testFirstTargetedEnrollmentReconcilesAfterRestart() {
+  const storage = new Map();
+  const subscriptionState = {};
+  const first = createHarness({
+    storage,
+    subscriptionState,
+    hasSubscription: false,
+    async fetch() { return response(500, { error: "temporary enrollment failure" }); },
+  });
+  await flush();
+  await first.window.DealNotifications.saveRadarRules(radarEnvelope(), { allowPermissionPrompt: true });
+  await flush();
+  assert.equal(first.calls.length, 1);
+  assert.equal(first.currentSubscription() !== null, true);
+
+  const restarted = createHarness({
+    storage,
+    subscriptionState,
+    async fetch() {
+      return response(200, { installationId: "restart-installation", managementSecret: "restart-secret" });
+    },
+  });
+  await flush();
+  await flush();
+
+  const state = restarted.window.DealNotifications.getPublicState();
+  assert.equal(restarted.counters.permission, 0);
+  assert.equal(restarted.counters.subscribe, 0);
+  assert.equal(restarted.calls.length, 1);
+  assert.equal(restarted.calls[0].body.installationId, null);
+  assert.equal(state.syncStatus, "synced");
+  assert.equal(state.enrolled, true);
+  assert.deepEqual(state.acknowledgedRadarRules, radarEnvelope());
+}
+
+async function testStartupReconcilesPersistedRadarIntentWithoutPrompting() {
+  const oldEnvelope = radarEnvelope([radarRule("laptop")]);
+  const desired = radarEnvelope([radarRule("monitor")]);
+  const storage = new Map();
+  storage.set("deal-alert-notification-intent-v1", JSON.stringify({
+    token: "persisted-token",
+    kind: "enable",
+    state: "error",
+    createdAt: 1,
+    thresholds: ["warming"],
+    radarRules: desired,
+    cleanupCredentials: [],
+    previousRadarRules: radarEnvelope([]),
+    errorCode: "sync_failed",
+    retryable: true,
+  }));
+  const harness = createHarness({
+    storage,
+    installation: {
+      installationId: "installation",
+      managementSecret: "secret",
+      thresholds: ["warming"],
+      radarRules: oldEnvelope,
+      validatedAt: Date.now(),
+      intentToken: "older-token",
+    },
+  });
+  await flush();
+  await flush();
+
+  assert.equal(harness.calls.length, 1);
+  assert.equal(harness.counters.permission, 0);
+  assert.deepEqual(harness.calls[0].body.radarRules, desired);
+  const state = harness.window.DealNotifications.getPublicState();
+  assert.equal(state.syncStatus, "synced");
+  assert.deepEqual(state.acknowledgedRadarRules, desired);
+}
+
+async function testOversizedSubscribeIntentIsStableAndNotRetried() {
+  const hugeEndpoint = "https://push.test/" + "x".repeat(33000);
+  const storage = new Map();
+  const subscriptionState = {};
+  const harness = createHarness({
+    storage,
+    subscriptionState,
+    subscriptionEndpoint: hugeEndpoint,
+    installation: {
+      installationId: "installation",
+      managementSecret: "secret",
+      thresholds: ["warming"],
+      radarRules: radarEnvelope([]),
+      validatedAt: Date.now(),
+    },
+  });
+  await flush();
+
+  const state = await harness.window.DealNotifications.saveRadarRules(radarEnvelope(), { allowPermissionPrompt: false });
+  assert.equal(state.syncStatus, "error");
+  assert.equal(state.errorCode, "request_too_large");
+  assert.equal(harness.calls.length, 0, "client byte validation rejects before fetch");
+  await harness.window.emit("focus");
+  await flush();
+  assert.equal(harness.calls.length, 0, "stable request_too_large intent is not automatically retried");
+
+  const restarted = createHarness({ storage, subscriptionState, subscriptionEndpoint: hugeEndpoint });
+  await flush();
+  await flush();
+  assert.equal(restarted.calls.length, 0, "repeated reloads do not retry a terminal request_too_large intent");
+  const restartedState = restarted.window.DealNotifications.getPublicState();
+  assert.equal(restartedState.syncStatus, "error");
+  assert.equal(restartedState.errorCode, "request_too_large");
+}
+
+async function testServerRadarValidationCodesAreTerminal() {
+  for (const code of ["radar_rules_too_large", "invalid_radar_rules"]) {
+    const storage = new Map();
+    const subscriptionState = {};
+    const harness = createHarness({
+      storage,
+      subscriptionState,
+      installation: {
+        installationId: "installation",
+        managementSecret: "secret",
+        thresholds: ["warming"],
+        radarRules: radarEnvelope([]),
+        validatedAt: Date.now(),
+      },
+      async fetch() { return response(400, { error: "invalid Radar state", code }); },
+    });
+    await flush();
+    const failed = await harness.window.DealNotifications.saveRadarRules(
+      radarEnvelope(),
+      { allowPermissionPrompt: false },
+    );
+    assert.equal(failed.syncStatus, "error");
+    assert.equal(failed.errorCode, code);
+    assert.equal(harness.calls.length, 1);
+    await harness.window.emit("focus");
+    await flush();
+    assert.equal(harness.calls.length, 1, `${code} cannot auto-retry`);
+
+    const restarted = createHarness({ storage, subscriptionState });
+    await flush();
+    await flush();
+    assert.equal(restarted.calls.length, 0, `${code} remains terminal after restart`);
+    assert.equal(restarted.window.DealNotifications.getPublicState().errorCode, code);
+  }
+}
+
+async function testPublicStateListenersAreIsolated() {
+  const harness = createHarness({ hasSubscription: false });
+  const observed = [];
+  harness.window.DealNotifications.subscribeState(() => { throw new Error("listener failure"); });
+  const unsubscribe = harness.window.DealNotifications.subscribeState((state) => observed.push(state.syncStatus));
+  await harness.window.DealNotifications.saveRadarRules(radarEnvelope(), { allowPermissionPrompt: true });
+  unsubscribe();
+  unsubscribe();
+  assert.equal(observed.includes("synced"), true, "a failing listener cannot block another listener");
+}
+
+async function testInvalidRemoteRuleNeverStartsAnIntent() {
+  const harness = createHarness({ hasSubscription: false });
+  const invalid = radarEnvelope([Object.assign(radarRule(), { name: "must stay local" })]);
+  await assert.rejects(
+    harness.window.DealNotifications.saveRadarRules(invalid, { allowPermissionPrompt: true }),
+    /Invalid Deal Radar rule/,
+  );
+  assert.equal(harness.calls.length, 0);
+  assert.equal(harness.storage.has("deal-alert-notification-intent-v1"), false);
+}
+
 (async function run() {
   await runTest("stale installation recovery", testStaleInstallationRecovers);
   await runTest("local Disable cleanup", testDisableAlwaysCleansUpLocally);
@@ -908,6 +1434,21 @@ async function testTimedOutReconciliationReleasesNextSave() {
   await runTest("provisional enrollment recovery", testProvisionalEnrollmentRecoversAfterNewerSaveFailure);
   await runTest("Disable cleanup retry", testFailedDisableCleanupRetriesOnRefresh);
   await runTest("API timeout releases lock", testTimedOutReconciliationReleasesNextSave);
+  await runTest("targeted-only public adapter enrollment", testTargetedOnlyEnrollmentUsesPublicAdapter);
+  await runTest("Radar JSONB compatibility and byte boundary", testRadarJsonbCompatibilityAndBoundaryValidation);
+  await runTest("background Radar permission outcome", testRadarSaveWithoutPermissionPromptReturnsStableState);
+  await runTest("mixed and cleared Radar preferences", testMixedAndClearRadarPreferencesPreserveBroadThresholds);
+  await runTest("failed Radar edit reconciliation", testFailedRadarEditPersistsDesiredAndLaterReconciles);
+  await runTest("failed Radar delete divergence", testFailedRadarDeleteKeepsAcknowledgedRuleVisible);
+  await runTest("failed final Radar clear divergence", testFailedFinalRadarClearWarnsAndPreservesLocalRules);
+  await runTest("failed final Radar clear restart reconciliation", testFailedFinalRadarClearSurvivesRestartAndReconciles);
+  await runTest("first targeted enrollment explicit retry", testFirstTargetedEnrollmentRetriesWithoutAnotherPrompt);
+  await runTest("first targeted enrollment startup retry", testFirstTargetedEnrollmentReconcilesAfterRestart);
+  await runTest("startup Radar intent reconciliation", testStartupReconcilesPersistedRadarIntentWithoutPrompting);
+  await runTest("stable oversized Radar request", testOversizedSubscribeIntentIsStableAndNotRetried);
+  await runTest("terminal server Radar validation", testServerRadarValidationCodesAreTerminal);
+  await runTest("public state listener isolation", testPublicStateListenersAreIsolated);
+  await runTest("invalid remote Radar rule", testInvalidRemoteRuleNeverStartsAnIntent);
   console.log("notification client tests passed");
 })().catch((error) => {
   console.error(error);

@@ -29,6 +29,7 @@ const DEAL_FIELDS = [
   "vote_delta",
   "votes",
 ];
+const MOMENTUM_DEAL_FIELDS = [...DEAL_FIELDS, "momentum_story"].sort();
 const VELOCITY_LABELS = new Set(["warming", "hot", "surging", "blazing", "on fire", "inferno"]);
 
 export class PublicationValidationError extends Error {
@@ -59,9 +60,36 @@ function isNullableFiniteNumber(value) {
   return value === null || (typeof value === "number" && Number.isFinite(value));
 }
 
+function validateMomentumStory(story, deal, index) {
+  assert(isRecord(story), `snapshot.deals[${index}].momentum_story must be an object.`);
+  assert(
+    hasOnlyKeys(story, ["sparkline_votes"]),
+    `snapshot.deals[${index}].momentum_story has unexpected or missing fields.`,
+  );
+  assert(
+    Array.isArray(story.sparkline_votes) && story.sparkline_votes.length === 16,
+    `snapshot.deals[${index}].momentum_story.sparkline_votes must contain 16 entries.`,
+  );
+  for (let bucket = 0; bucket < story.sparkline_votes.length; bucket += 1) {
+    const value = story.sparkline_votes[bucket];
+    assert(
+      value === null || Number.isSafeInteger(value),
+      `snapshot.deals[${index}].momentum_story.sparkline_votes[${bucket}] must be null or an integer.`,
+    );
+  }
+  assert(
+    story.sparkline_votes[15] === deal.votes,
+    `snapshot.deals[${index}].momentum_story final vote must match snapshot.deals[${index}].votes.`,
+  );
+}
+
 function validateDeal(deal, index) {
   assert(isRecord(deal), `snapshot.deals[${index}] must be an object.`);
-  assert(hasOnlyKeys(deal, DEAL_FIELDS), `snapshot.deals[${index}] has unexpected or missing fields.`);
+  const hasMomentumStory = Object.prototype.hasOwnProperty.call(deal, "momentum_story");
+  assert(
+    hasOnlyKeys(deal, hasMomentumStory ? MOMENTUM_DEAL_FIELDS : DEAL_FIELDS),
+    `snapshot.deals[${index}] has unexpected or missing fields.`,
+  );
   assert(
     typeof deal.thread_id === "string" && deal.thread_id.length > 0 && deal.thread_id.length <= 128,
     `snapshot.deals[${index}].thread_id must be a non-empty string.`,
@@ -107,6 +135,7 @@ function validateDeal(deal, index) {
     deal.velocity_label === null || VELOCITY_LABELS.has(deal.velocity_label),
     `snapshot.deals[${index}].velocity_label is invalid.`,
   );
+  if (hasMomentumStory) validateMomentumStory(deal.momentum_story, deal, index);
 }
 
 export function isIsoUtc(value) {

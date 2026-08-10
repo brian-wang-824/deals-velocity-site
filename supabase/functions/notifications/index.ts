@@ -3,10 +3,15 @@ import webpush from "npm:web-push@3.6.7";
 import {
   acceptedDeliveryValues,
   assertDeliveryStatusPersisted,
+  classifyPushError,
   DELIVERY_STATUS,
+  MAX_PUSH_PAYLOAD_BYTES,
+  payloadByteLength,
+  readBoundedJsonRequest,
   normalizeThresholds,
   PUSH_DELIVERY_OPTIONS,
   processNotificationSnapshot,
+  validateRemoteRadarEnvelope,
 } from "./logic.mjs";
 
 const cors = {
@@ -56,8 +61,22 @@ async function installationExists(installationId: string): Promise<boolean> {
 }
 
 async function subscribe(req: Request, body: any) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return response({ ok: false, error: "Request body must be an object." }, 400);
+  }
   const selected = thresholds(body.thresholds);
-  if (!selected.length) return response({ error: "Select at least one threshold." }, 400);
+  const radarWasProvided = Object.prototype.hasOwnProperty.call(body, "radarRules");
+  let requestedRadarRules: any = null;
+  if (radarWasProvided) {
+    try {
+      requestedRadarRules = validateRemoteRadarEnvelope(body.radarRules);
+    } catch (error) {
+      return response({
+        error: "Invalid Deal Radar rules.",
+        code: (error as any)?.code || "invalid_radar_rules",
+      }, 400);
+    }
+  }
   const subscription = body.subscription;
   if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
     return response({ error: "Invalid push subscription." }, 400);
@@ -74,6 +93,12 @@ async function subscribe(req: Request, body: any) {
       code: stale ? "stale_installation" : "invalid_installation_credentials",
     }, 401);
   }
+  const radarRules = radarWasProvided
+    ? requestedRadarRules
+    : existing?.radar_rules || { version: 1, rules: [] };
+  if (!selected.length && !radarRules.rules.length) {
+    return response({ error: "Select at least one threshold or Deal Radar rule." }, 400);
+  }
   let newSecret: string | null = null;
   if (!existing) {
     installationId = crypto.randomUUID();
@@ -89,6 +114,7 @@ async function subscribe(req: Request, body: any) {
     auth: subscription.keys.auth,
     expiration_time: subscription.expirationTime,
     thresholds: selected,
+    radar_rules: radarRules,
     enabled: true,
     user_agent: req.headers.get("user-agent"),
     updated_at: new Date().toISOString(),
@@ -99,12 +125,12 @@ async function subscribe(req: Request, body: any) {
     : supabase.from("push_subscriptions").upsert(record, { onConflict: "endpoint" });
   const { error } = await query;
   if (error) {
-    console.error("Could not save push subscription", {
-      code: error.code,
-      message: error.message,
-      details: error.details,
-      hint: error.hint,
-    });
+    // Database details can echo the rejected row, including private Radar
+    // criteria. Keep operational logging to the provider's stable error code.
+    console.error("Could not save push subscription", { code: error.code });
+    if (error.code === "23514" && String(error.message || "").includes("valid_radar_rules")) {
+      return response({ error: "Invalid Deal Radar rules.", code: "invalid_radar_rules" }, 400);
+    }
     return response({ error: "Could not save subscription." }, 500);
   }
   return response({ installationId, managementSecret: newSecret });
@@ -120,9 +146,7 @@ async function disable(body: any) {
   }
   const { error } = await supabase.from("push_subscriptions").delete().eq("id", existing.id);
   if (error) {
-    console.error("Could not disable push subscription", {
-      code: error.code, message: error.message, details: error.details, hint: error.hint,
-    });
+    console.error("Could not disable push subscription", { code: error.code });
     return response({ error: "Could not disable subscription." }, 500);
   }
   return response({ ok: true });
@@ -159,6 +183,13 @@ async function markDelivery(delivery: any, values: Record<string, unknown>) {
 
 async function sendDelivery(delivery: any): Promise<boolean> {
   let pushError: any = null;
+  if (payloadByteLength(delivery.payload) > MAX_PUSH_PAYLOAD_BYTES) {
+    await markDelivery(delivery, {
+      status: DELIVERY_STATUS.FAILED_PERMANENT,
+      error_message: "payload_too_large",
+    });
+    return false;
+  }
   try {
     await webpush.sendNotification({
       endpoint: delivery.endpoint,
@@ -173,13 +204,13 @@ async function sendDelivery(delivery: any): Promise<boolean> {
     return true;
   }
 
-  const permanent = pushError?.statusCode === 404 || pushError?.statusCode === 410;
+  const classification = classifyPushError(pushError);
   await markDelivery(delivery, {
-    status: permanent ? DELIVERY_STATUS.FAILED_PERMANENT : DELIVERY_STATUS.FAILED_TRANSIENT,
-    error_message: String(pushError?.message || pushError).slice(0, 1000),
-    ...(permanent ? {} : { next_attempt_at: new Date(Date.now() + 5 * 60 * 1000).toISOString() }),
+    status: classification.status,
+    error_message: classification.errorMessage,
+    ...(classification.retry ? { next_attempt_at: new Date(Date.now() + 5 * 60 * 1000).toISOString() } : {}),
   });
-  if (permanent) {
+  if (classification.deleteSubscription) {
     const { error } = await supabase.from("push_subscriptions").delete().eq("id", delivery.subscription_id);
     if (error) throw error;
   }
@@ -195,7 +226,7 @@ async function loadHeatState(threadIds: string[]) {
 
 async function loadActiveSubscriptions() {
   const { data, error } = await supabase.from("push_subscriptions")
-    .select("id,thresholds").eq("enabled", true);
+    .select("id,thresholds,radar_rules").eq("enabled", true);
   if (error) throw error;
   return data || [];
 }
@@ -254,8 +285,17 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") return response({ error: "Method not allowed." }, 405);
   try {
     const path = new URL(req.url).pathname.replace(/\/$/, "");
+    if (path.endsWith("/subscribe")) {
+      const parsed = await readBoundedJsonRequest(req);
+      if (!parsed.ok) {
+        return response({
+          error: parsed.code === "request_too_large" ? "Notification request is too large." : "Invalid JSON body.",
+          code: parsed.code,
+        }, parsed.status);
+      }
+      return await subscribe(req, parsed.value);
+    }
     const body = await req.json();
-    if (path.endsWith("/subscribe")) return await subscribe(req, body);
     if (path.endsWith("/disable")) return await disable(body);
     if (path.endsWith("/process")) return await processSnapshot(req, body);
     return response({ error: "Not found." }, 404);

@@ -110,6 +110,10 @@ class TestRunScrapeEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(published["snapshot"]["deals"][0]["thread_id"], "1")
         self.assertIsNone(published["snapshot"]["deals"][0]["recent_velocity"])
         self.assertEqual(
+            published["snapshot"]["deals"][0]["momentum_story"],
+            {"sparkline_votes": [None] * 15 + [10]},
+        )
+        self.assertEqual(
             published["state"]["snapshots"][-1],
             {"scraped_at": "2026-07-18T13:00:00Z", "votes": {"1": 10}},
         )
@@ -138,7 +142,11 @@ class TestRunScrapeEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(deal["vote_delta"], 2)
         self.assertEqual(deal["recent_velocity"], 12.0)
         self.assertEqual(deal["velocity_label"], "hot")
+        self.assertEqual(deal["momentum_story"]["sparkline_votes"][-1], 10)
+        self.assertEqual(len(deal["momentum_story"]["sparkline_votes"]), 16)
         self.assertEqual(len(captured["state"]["snapshots"]), 2)
+        self.assertEqual(set(captured["state"]), {"schema_version", "snapshots"})
+        self.assertEqual(set(captured["state"]["snapshots"][-1]), {"scraped_at", "votes"})
         self.assertEqual(captured["parent_version"], PARENT_VERSION)
 
     async def test_empty_scrape_leaves_current_publication_untouched(self):

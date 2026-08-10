@@ -24,6 +24,234 @@
   var RECONCILE_INTERVAL_MS = 5 * 60 * 1000;
   var ACTION_PENDING_MS = 5 * 60 * 1000;
   var NOTIFICATION_LOCK_NAME = "deal-alert-notification-sync-v1";
+  var MAX_RADAR_ENVELOPE_BYTES = 8 * 1024;
+  var MAX_SUBSCRIBE_REQUEST_BYTES = 32 * 1024;
+  var EMPTY_RADAR_RULES = { version: 1, rules: [] };
+  var RADAR_RULE_KEYS = [
+    "excludeTerms", "id", "keywords", "maxSimplePriceCents", "minDiscountTenths",
+    "notifyAt", "stores",
+  ];
+  var UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  var TERMINAL_INTENT_ERROR_CODES = {
+    invalid_radar_rules: true,
+    radar_rules_too_large: true,
+    request_too_large: true,
+  };
+  var publicStateListeners = [];
+  var lastPublicState = null;
+
+  function utf8ByteLength(value) {
+    var text = String(value);
+    var length = 0;
+    for (var index = 0; index < text.length; index += 1) {
+      var code = text.charCodeAt(index);
+      if (code < 0x80) length += 1;
+      else if (code < 0x800) length += 2;
+      else if (code >= 0xD800 && code <= 0xDBFF && index + 1 < text.length &&
+          text.charCodeAt(index + 1) >= 0xDC00 && text.charCodeAt(index + 1) <= 0xDFFF) {
+        length += 4;
+        index += 1;
+      } else length += 3;
+    }
+    return length;
+  }
+
+  function isJsonbCompatibleText(value) {
+    if (typeof value !== "string") return false;
+    for (var index = 0; index < value.length; index += 1) {
+      var code = value.charCodeAt(index);
+      if (code === 0) return false;
+      if (code >= 0xD800 && code <= 0xDBFF) {
+        var next = value.charCodeAt(index + 1);
+        if (!(next >= 0xDC00 && next <= 0xDFFF)) return false;
+        index += 1;
+      } else if (code >= 0xDC00 && code <= 0xDFFF) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function jsonbSeparatorWhitespace(value) {
+    if (Array.isArray(value)) {
+      return Math.max(value.length - 1, 0) + value.reduce(function (total, item) {
+        return total + jsonbSeparatorWhitespace(item);
+      }, 0);
+    }
+    if (isPlainObject(value)) {
+      var keys = Object.keys(value);
+      return keys.length + Math.max(keys.length - 1, 0) + keys.reduce(function (total, key) {
+        return total + jsonbSeparatorWhitespace(value[key]);
+      }, 0);
+    }
+    return 0;
+  }
+
+  function jsonbTextByteLength(value) {
+    return utf8ByteLength(JSON.stringify(value)) + jsonbSeparatorWhitespace(value);
+  }
+
+  function cloneRadarRules(value) {
+    return JSON.parse(JSON.stringify(value || EMPTY_RADAR_RULES));
+  }
+
+  function isPlainObject(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    var prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null ||
+      Boolean(prototype.constructor && prototype.constructor.name === "Object");
+  }
+
+  function hasExactKeys(value, expected) {
+    var actual = Object.keys(value).sort();
+    return actual.length === expected.length && expected.every(function (key, index) {
+      return actual[index] === key;
+    });
+  }
+
+  function normalizeRadarText(value) {
+    if (typeof value !== "string") return "";
+    return value.trim().replace(/\s+/g, " ").normalize("NFKC").toLowerCase();
+  }
+
+  function validRadarTerms(value) {
+    if (!Array.isArray(value) || value.length > 5) return false;
+    var seen = Object.create(null);
+    return value.every(function (term) {
+      if (!isJsonbCompatibleText(term) || term !== term.trim() || Array.from(term).length < 1 ||
+          Array.from(term).length > 40) return false;
+      var normalized = normalizeRadarText(term);
+      if (!normalized || seen[normalized]) return false;
+      seen[normalized] = true;
+      return true;
+    });
+  }
+
+  function validateRadarRules(value) {
+    if (!isPlainObject(value) || !hasExactKeys(value, ["rules", "version"]) || value.version !== 1 ||
+        !Array.isArray(value.rules) || value.rules.length > 5) throw new TypeError("Invalid Deal Radar rules.");
+    var ids = Object.create(null);
+    value.rules.forEach(function (rule) {
+      if (!isPlainObject(rule) || !hasExactKeys(rule, RADAR_RULE_KEYS) ||
+          typeof rule.id !== "string" || !UUID_PATTERN.test(rule.id) || ids[rule.id] ||
+          !validRadarTerms(rule.keywords) || !validRadarTerms(rule.stores) || !validRadarTerms(rule.excludeTerms) ||
+          rule.keywords.length + rule.stores.length + rule.excludeTerms.length > 15 ||
+          !(rule.maxSimplePriceCents === null || Number.isInteger(rule.maxSimplePriceCents) &&
+            rule.maxSimplePriceCents >= 0 && rule.maxSimplePriceCents <= 100000000) ||
+          !(rule.minDiscountTenths === null || Number.isInteger(rule.minDiscountTenths) &&
+            rule.minDiscountTenths >= 1 && rule.minDiscountTenths <= 1000)) {
+        throw new TypeError("Invalid Deal Radar rule.");
+      }
+      var notifyAt = normalizeThresholds(rule.notifyAt);
+      if (!rule.notifyAt.length || notifyAt.length !== rule.notifyAt.length ||
+          !notifyAt.every(function (heat, index) { return heat === rule.notifyAt[index]; }) ||
+          !(rule.keywords.length || rule.stores.length || rule.excludeTerms.length ||
+            rule.maxSimplePriceCents !== null || rule.minDiscountTenths !== null)) {
+        throw new TypeError("Invalid Deal Radar rule.");
+      }
+      ids[rule.id] = true;
+    });
+    if (jsonbTextByteLength(value) > MAX_RADAR_ENVELOPE_BYTES) {
+      var error = new RangeError("Deal Radar rules are too large.");
+      error.code = "radar_rules_too_large";
+      throw error;
+    }
+    return cloneRadarRules(value);
+  }
+
+  function radarRulesForInstallation(installation) {
+    try { return validateRadarRules(installation && installation.radarRules || EMPTY_RADAR_RULES); }
+    catch (_error) { return cloneRadarRules(EMPTY_RADAR_RULES); }
+  }
+
+  function radarRulesEqual(left, right) {
+    return JSON.stringify(left || EMPTY_RADAR_RULES) === JSON.stringify(right || EMPTY_RADAR_RULES);
+  }
+
+  function deepFreeze(value) {
+    if (!value || typeof value !== "object" || Object.isFrozen(value)) return value;
+    Object.keys(value).forEach(function (key) { deepFreeze(value[key]); });
+    return Object.freeze(value);
+  }
+
+  function desiredRadarRules() {
+    var intent = readIntent();
+    if (intent && intent.kind === "disable") return cloneRadarRules(EMPTY_RADAR_RULES);
+    if (intent && intent.radarRules) {
+      try { return validateRadarRules(intent.radarRules); } catch (_error) {}
+    }
+    return radarRulesForInstallation(readInstallation() || readProvisionalInstallation());
+  }
+
+  function acknowledgedRadarRules() {
+    var installation = readInstallation() || readProvisionalInstallation();
+    if (installation) return radarRulesForInstallation(installation);
+    var intent = readIntent();
+    if (intent && intent.kind === "disable" && intent.previousRadarRules) {
+      try { return validateRadarRules(intent.previousRadarRules); } catch (_error) {}
+    }
+    return cloneRadarRules(EMPTY_RADAR_RULES);
+  }
+
+  function desiredThresholds() {
+    var intent = readIntent();
+    if (intent && intent.kind === "disable") return [];
+    if (intent && intent.kind === "enable") return normalizeThresholds(intent.thresholds);
+    var installation = readInstallation() || readProvisionalInstallation();
+    return normalizeThresholds(installation && installation.thresholds);
+  }
+
+  function createPublicState() {
+    var desired = desiredRadarRules();
+    var acknowledged = acknowledgedRadarRules();
+    var intent = readIntent();
+    var cleanupPending = disableCleanupIsPending(intent);
+    var syncStatus = cleanupPending
+      ? intent.state === "error" ? "error" : "pending"
+      : radarRulesEqual(desired, acknowledged) ? "synced"
+        : intent && intent.state === "error" ? "error" : "pending";
+    return deepFreeze({
+      supported: isSupported(),
+      permission: typeof Notification === "undefined" ? "unsupported" : Notification.permission,
+      enrolled: Boolean(readInstallation()),
+      busy: userActionInProgress,
+      broadThresholds: desiredThresholds(),
+      desiredRadarRules: desired,
+      acknowledgedRadarRules: acknowledged,
+      syncStatus: syncStatus,
+      errorCode: intent && typeof intent.errorCode === "string" ? intent.errorCode : "",
+    });
+  }
+
+  function publishPublicState() {
+    var next = createPublicState();
+    if (lastPublicState && JSON.stringify(lastPublicState) === JSON.stringify(next)) return next;
+    lastPublicState = next;
+    publicStateListeners.slice().forEach(function (listener) {
+      try { listener(next); } catch (error) {
+        if (window.console && typeof window.console.error === "function") {
+          window.console.error("Deal notification state listener failed.", error);
+        }
+      }
+    });
+    return next;
+  }
+
+  function subscribePublicState(listener) {
+    if (typeof listener !== "function") throw new TypeError("State listener must be a function.");
+    publicStateListeners.push(listener);
+    try { listener(lastPublicState || createPublicState()); } catch (error) {
+      if (window.console && typeof window.console.error === "function") {
+        window.console.error("Deal notification state listener failed.", error);
+      }
+    }
+    var active = true;
+    return function () {
+      if (!active) return;
+      active = false;
+      publicStateListeners = publicStateListeners.filter(function (candidate) { return candidate !== listener; });
+    };
+  }
 
   function isSupported() {
     return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
@@ -73,22 +301,37 @@
   function readIntent() {
     try {
       var value = JSON.parse(localStorage.getItem(INTENT_STORAGE_KEY) || "null");
-      return value && value.token && value.kind ? value : null;
+      if (!value || !value.token || !value.kind) return null;
+      if (value.kind === "enable" && !value.radarRules) {
+        value.radarRules = radarRulesForInstallation(readInstallation() || readProvisionalInstallation());
+      }
+      return value;
     } catch (_error) {
       return null;
     }
   }
 
-  function beginIntent(kind, thresholds, cleanupCredentials) {
+  function disableCleanupIsPending(intent) {
+    return Boolean(intent && intent.kind === "disable" &&
+      (intent.state !== "complete" || intent.cleanupCredentials && intent.cleanupCredentials.length));
+  }
+
+  function beginIntent(kind, thresholds, cleanupCredentials, radarRules, previousRadarRules, enrollmentAuthorized) {
     var intent = {
       token: Date.now().toString(36) + ":" + Math.random().toString(36).slice(2),
       kind: kind,
       state: "pending",
       createdAt: Date.now(),
       thresholds: normalizeThresholds(thresholds),
+      radarRules: kind === "disable" ? cloneRadarRules(EMPTY_RADAR_RULES) : validateRadarRules(radarRules),
       cleanupCredentials: cleanupCredentials || [],
+      previousRadarRules: previousRadarRules ? validateRadarRules(previousRadarRules) : cloneRadarRules(EMPTY_RADAR_RULES),
+      enrollmentAuthorized: kind === "enable" && enrollmentAuthorized === true,
+      errorCode: "",
+      retryable: true,
     };
     localStorage.setItem(INTENT_STORAGE_KEY, JSON.stringify(intent));
+    publishPublicState();
     return intent;
   }
 
@@ -110,7 +353,21 @@
   function completeIntent(intent) {
     if (!intentIsCurrent(intent)) return;
     intent.state = "complete";
+    intent.errorCode = "";
+    intent.retryable = false;
+    if (intent.kind === "disable") intent.previousRadarRules = cloneRadarRules(EMPTY_RADAR_RULES);
     localStorage.setItem(INTENT_STORAGE_KEY, JSON.stringify(intent));
+    publishPublicState();
+  }
+
+  function failIntent(intent, error) {
+    if (!intentIsCurrent(intent)) return;
+    intent.state = "error";
+    intent.errorCode = error && error.code ? String(error.code).slice(0, 80) :
+      error && /timed out/i.test(String(error.message || "")) ? "timeout" : "sync_failed";
+    intent.retryable = !TERMINAL_INTENT_ERROR_CODES[intent.errorCode];
+    localStorage.setItem(INTENT_STORAGE_KEY, JSON.stringify(intent));
+    publishPublicState();
   }
 
   function candidateInstallation(subscription) {
@@ -158,6 +415,13 @@
 
   async function api(path, body) {
     if (!config.edgeFunctionUrl) throw new Error("Notification service is not configured.");
+    var serializedBody = JSON.stringify(body);
+    if (path === "/subscribe" && utf8ByteLength(serializedBody) > MAX_SUBSCRIBE_REQUEST_BYTES) {
+      var sizeError = new RangeError("Notification request is too large.");
+      sizeError.status = 413;
+      sizeError.code = "request_too_large";
+      throw sizeError;
+    }
     var controller = typeof AbortController === "function" ? new AbortController() : null;
     var timedOut = false;
     var timeout = controller ? setTimeout(function () {
@@ -169,7 +433,7 @@
       response = await fetch(config.edgeFunctionUrl.replace(/\/$/, "") + path, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: serializedBody,
         signal: controller ? controller.signal : undefined,
       });
     } catch (error) {
@@ -192,6 +456,7 @@
     enableButton.disabled = busy;
     disableButton.disabled = busy;
     thresholdInputs.forEach(function (input) { input.disabled = busy; });
+    publishPublicState();
   }
 
   function applyThresholds(values) {
@@ -226,7 +491,10 @@
       }
       var registration = isSupported() ? await navigator.serviceWorker.getRegistration() : null;
       subscription = registration ? await registration.pushManager.getSubscription() : null;
-      if (!(options && options.skipReconciliation) && registration && installation && subscription &&
+      var resumableEnrollment = Boolean(refreshIntent && refreshIntent.kind === "enable" &&
+        refreshIntent.enrollmentAuthorized === true && refreshIntent.state !== "complete" &&
+        refreshIntent.retryable !== false && !intentIsPending(refreshIntent));
+      if (!(options && options.skipReconciliation) && registration && (installation || resumableEnrollment) && subscription &&
           Notification.permission === "granted") {
         var reconciled = await reconcileInstallation(
           registration,
@@ -239,10 +507,16 @@
       }
     } catch (_error) {
       reconciliationError = _error;
+      if (refreshIntent && refreshIntent.kind === "enable" && !intentIsPending(refreshIntent)) {
+        failIntent(refreshIntent, _error);
+      }
     }
 
     if (suppressDomWrite || !reconciliationIsCurrent(refreshGeneration) || userActionInProgress ||
-        !intentTokenIsUnchanged(refreshIntent)) return;
+        !intentTokenIsUnchanged(refreshIntent)) {
+      publishPublicState();
+      return;
+    }
 
     committedInstallation = readInstallation();
     var active = Boolean(
@@ -253,8 +527,13 @@
     );
     enableButton.textContent = active ? "Save selections" : "Enable notifications";
     disableButton.hidden = !(installation || subscription);
+    var currentIntent = readIntent();
+    var disablePending = disableCleanupIsPending(currentIntent);
+    var publicState = publishPublicState();
     if (!(options && options.preserveStatus)) {
-      status.textContent = reconciliationError
+      status.textContent = disablePending || publicState.syncStatus !== "synced"
+        ? "Alert change pending \u2014 your previous alert settings may still be active."
+        : reconciliationError
         ? "Alert settings could not be synced. Open this panel while online to retry."
         : active
           ? "Notifications are on for this device."
@@ -369,7 +648,8 @@
       localStorage.removeItem(STORAGE_KEY);
       localStorage.removeItem(PROVISIONAL_STORAGE_KEY);
       currentIntent.cleanupCredentials = failedCleanup;
-      completeIntent(currentIntent);
+      if (remoteError) failIntent(currentIntent, remoteError);
+      else completeIntent(currentIntent);
       return { disabled: !remoteError, error: remoteError };
     });
   }
@@ -386,10 +666,19 @@
     if (visibleIntent && (visibleIntent.kind === "disable" || intentIsPending(visibleIntent))) {
       return { installation: visibleIntent.kind === "disable" ? null : readInstallation(), subscription: subscription };
     }
+    if (visibleIntent && visibleIntent.kind === "enable" && visibleIntent.state === "error" &&
+        visibleIntent.retryable === false) {
+      return { installation: readInstallation(), subscription: subscription };
+    }
     installation = readInstallation() || installation;
-    var endpointChanged = installation.endpoint !== subscription.endpoint;
-    var visibleIntentMatches = !visibleIntent || installation.intentToken === visibleIntent.token;
-    if (!endpointChanged && visibleIntentMatches &&
+    var visibleIntentCanEnroll = Boolean(!installation && visibleIntent && visibleIntent.kind === "enable" &&
+      visibleIntent.enrollmentAuthorized === true);
+    if (!installation && !visibleIntentCanEnroll) {
+      return { installation: null, subscription: subscription };
+    }
+    var endpointChanged = !installation || installation.endpoint !== subscription.endpoint;
+    var visibleIntentMatches = !visibleIntent || Boolean(installation && installation.intentToken === visibleIntent.token);
+    if (installation && !endpointChanged && visibleIntentMatches &&
         Date.now() - Number(installation.validatedAt || 0) < RECONCILE_INTERVAL_MS) {
       return { installation: installation, subscription: subscription };
     }
@@ -408,13 +697,21 @@
           subscription: currentSubscription,
         };
       }
+      if (operationIntent && operationIntent.kind === "enable" && operationIntent.state === "error" &&
+          operationIntent.retryable === false) {
+        return { installation: readInstallation(), subscription: currentSubscription };
+      }
       var currentInstallation = candidateInstallation(currentSubscription);
-      if (!currentInstallation || !currentSubscription) {
+      var operationCanEnroll = Boolean(!currentInstallation && operationIntent && operationIntent.kind === "enable" &&
+        operationIntent.enrollmentAuthorized === true);
+      if (!currentSubscription || !currentInstallation && !operationCanEnroll) {
         return { installation: currentInstallation, subscription: currentSubscription };
       }
-      endpointChanged = currentInstallation.endpoint !== currentSubscription.endpoint;
-      var operationIntentMatches = !operationIntent || currentInstallation.intentToken === operationIntent.token;
-      if (!endpointChanged && operationIntentMatches &&
+      endpointChanged = !currentInstallation || currentInstallation.endpoint !== currentSubscription.endpoint;
+      var operationIntentMatches = !operationIntent || Boolean(
+        currentInstallation && currentInstallation.intentToken === operationIntent.token
+      );
+      if (currentInstallation && !endpointChanged && operationIntentMatches &&
           Date.now() - Number(currentInstallation.validatedAt || 0) < RECONCILE_INTERVAL_MS) {
         return { installation: currentInstallation, subscription: currentSubscription };
       }
@@ -423,14 +720,18 @@
         operationIntent && operationIntent.kind === "enable"
           ? operationIntent.thresholds : currentInstallation.thresholds,
       );
-      if (!selected.length) throw new Error("Stored alert settings are incomplete.");
+      var radarRules = operationIntent && operationIntent.kind === "enable"
+        ? validateRadarRules(operationIntent.radarRules)
+        : radarRulesForInstallation(currentInstallation);
+      if (!selected.length && !radarRules.rules.length) throw new Error("Stored alert settings are incomplete.");
       var result;
       try {
         result = await api("/subscribe", {
-          installationId: currentInstallation.installationId,
-          managementSecret: currentInstallation.managementSecret,
+          installationId: currentInstallation ? currentInstallation.installationId : null,
+          managementSecret: currentInstallation ? currentInstallation.managementSecret : null,
           subscription: subscriptionJson(currentSubscription),
           thresholds: selected,
+          radarRules: radarRules,
         });
       } catch (error) {
         if (!isStaleInstallationError(error)) throw error;
@@ -453,6 +754,7 @@
           managementSecret: null,
           subscription: subscriptionJson(currentSubscription),
           thresholds: selected,
+          radarRules: radarRules,
         });
       }
 
@@ -465,6 +767,7 @@
         installationId: result.installationId,
         managementSecret: managementSecret,
         thresholds: selected,
+        radarRules: radarRules,
         endpoint: currentSubscription.endpoint,
         validatedAt: Date.now(),
         intentToken: operationIntent ? operationIntent.token : null,
@@ -474,6 +777,8 @@
       }
       writeInstallation(savedInstallation);
       localStorage.removeItem(PROVISIONAL_STORAGE_KEY);
+      if (operationIntent && intentIsCurrent(operationIntent)) completeIntent(operationIntent);
+      publishPublicState();
       return { installation: savedInstallation, subscription: currentSubscription };
     });
 
@@ -484,97 +789,164 @@
     }
   }
 
-  async function enableNotifications() {
-    var thresholds = selectedThresholds();
-    if (!thresholds.length) {
-      status.textContent = "Select at least one heat level first.";
-      return;
-    }
-    if (!isSupported()) {
-      status.textContent = "This browser does not support Web Push notifications.";
-      return;
-    }
+  function stableError(message, code) {
+    var error = new Error(message);
+    error.code = code;
+    return error;
+  }
+
+  async function performEnableIntent(intent, allowPermissionPrompt) {
+    if (!isSupported()) throw stableError("This browser does not support Web Push notifications.", "unsupported");
     if (!config.vapidPublicKey || !config.edgeFunctionUrl) {
-      status.textContent = "Notification service is not configured yet.";
-      return;
+      throw stableError("Notification service is not configured yet.", "not_configured");
     }
-    var intent = beginIntent("enable", thresholds, []);
+    if (Notification.permission !== "granted") {
+      if (!allowPermissionPrompt) {
+        throw stableError("Notification permission is required.", "permission_required");
+      }
+      var permission = await Notification.requestPermission();
+      if (permission !== "granted") {
+        throw stableError("Notification permission was not granted.", "permission_denied");
+      }
+    }
+    var registration = allowPermissionPrompt
+      ? await navigator.serviceWorker.register("/service-worker.js", { scope: "/" })
+      : await navigator.serviceWorker.getRegistration();
+    if (!registration) throw stableError("Notification permission is required.", "permission_required");
+    if (allowPermissionPrompt) await navigator.serviceWorker.ready;
+    var saved = await withNotificationLock(async function () {
+      if (!intentIsCurrent(intent)) return false;
+      var subscription = await registration.pushManager.getSubscription();
+      var installation = candidateInstallation(subscription);
+      if (!subscription) {
+        if (!allowPermissionPrompt) {
+          throw stableError("Notification permission is required.", "permission_required");
+        }
+        subscription = await createSubscription(registration);
+        installation = candidateInstallation(subscription);
+      }
+      if (!installation && !allowPermissionPrompt && intent.enrollmentAuthorized !== true) {
+        throw stableError("Notification permission is required.", "permission_required");
+      }
+      if (!intentIsCurrent(intent)) return false;
+      var thresholds = normalizeThresholds(intent.thresholds);
+      var radarRules = validateRadarRules(intent.radarRules);
+      var requestBody = {
+        installationId: installation ? installation.installationId : null,
+        managementSecret: installation ? installation.managementSecret : null,
+        subscription: subscriptionJson(subscription),
+        thresholds: thresholds,
+        radarRules: radarRules,
+      };
+      var result;
+      try {
+        result = await api("/subscribe", requestBody);
+      } catch (error) {
+        // A deleted endpoint can leave valid-looking browser credentials. Keep
+        // the existing one-writer recovery path and enroll only after the server
+        // proves those credentials stale.
+        if (!installation || !isStaleInstallationError(error)) throw error;
+        if (!intentIsCurrent(intent)) return false;
+        subscription = await replaceSubscription(registration, subscription);
+        if (!intentIsCurrent(intent)) return false;
+        installation = null;
+        result = await api("/subscribe", {
+          installationId: null,
+          managementSecret: null,
+          subscription: subscriptionJson(subscription),
+          thresholds: thresholds,
+          radarRules: radarRules,
+        });
+      }
+      var managementSecret = result.managementSecret || (installation ? installation.managementSecret : null);
+      if (!result.installationId || !managementSecret) {
+        throw new Error("Notification service returned incomplete installation credentials.");
+      }
+      var savedInstallation = {
+        installationId: result.installationId,
+        managementSecret: managementSecret,
+        thresholds: thresholds,
+        radarRules: radarRules,
+        endpoint: subscription.endpoint,
+        validatedAt: Date.now(),
+        intentToken: intent.token,
+      };
+      if (!intentIsCurrent(intent)) {
+        await settleSupersededInstallation(registration, subscription, savedInstallation);
+        return false;
+      }
+      writeInstallation(savedInstallation);
+      localStorage.removeItem(PROVISIONAL_STORAGE_KEY);
+      completeIntent(intent);
+      return true;
+    });
+    return saved;
+  }
+
+  async function runEnableIntent(intent, allowPermissionPrompt) {
     installationGeneration += 1;
     userActionInProgress = true;
     setBusy(true);
     try {
-      var permission = await Notification.requestPermission();
-      if (permission !== "granted") throw new Error("Notification permission was not granted.");
-      var registration = await navigator.serviceWorker.register("/service-worker.js", { scope: "/" });
-      await navigator.serviceWorker.ready;
-      var saved = await withNotificationLock(async function () {
-        if (!intentIsCurrent(intent)) return false;
-        var subscription = await registration.pushManager.getSubscription();
-        if (!subscription) {
-          subscription = await createSubscription(registration);
-        }
-        if (!intentIsCurrent(intent)) return false;
-        var installation = candidateInstallation(subscription);
-        var requestBody = {
-          installationId: installation ? installation.installationId : null,
-          managementSecret: installation ? installation.managementSecret : null,
-          subscription: subscriptionJson(subscription),
-          thresholds: thresholds,
-        };
-        var result;
-        try {
-          result = await api("/subscribe", requestBody);
-        } catch (error) {
-          // A 404/410 push response removes the server row, but mobile browsers
-          // can retain both the dead PushSubscription and its local credentials.
-          // Replace the endpoint and enroll it as a fresh installation.
-          var staleInstallation = isStaleInstallationError(error);
-          if (!installation || !staleInstallation) throw error;
-          if (!intentIsCurrent(intent)) return false;
-          subscription = await replaceSubscription(registration, subscription);
-          if (!intentIsCurrent(intent)) return false;
-          installation = null;
-          result = await api("/subscribe", {
-            installationId: null,
-            managementSecret: null,
-            subscription: subscriptionJson(subscription),
-            thresholds: thresholds,
-          });
-        }
-        var managementSecret = result.managementSecret || (installation ? installation.managementSecret : null);
-        if (!result.installationId || !managementSecret) {
-          throw new Error("Notification service returned incomplete installation credentials.");
-        }
-        var savedInstallation = {
-          installationId: result.installationId,
-          managementSecret: managementSecret,
-          thresholds: thresholds,
-          endpoint: subscription.endpoint,
-          validatedAt: Date.now(),
-          intentToken: intent.token,
-        };
-        if (!intentIsCurrent(intent)) {
-          await settleSupersededInstallation(registration, subscription, savedInstallation);
-          return false;
-        }
-        writeInstallation(savedInstallation);
-        localStorage.removeItem(PROVISIONAL_STORAGE_KEY);
-        return true;
-      });
-      if (!saved) {
-        status.textContent = "Notification settings changed in another app window.";
-        return;
-      }
-      selectionsDirty = false;
-      status.textContent = "Notifications enabled for " + thresholds.length + " heat level" + (thresholds.length === 1 ? "." : "s.");
+      var saved = await performEnableIntent(intent, allowPermissionPrompt);
+      if (!saved) throw stableError("Notification settings changed in another app window.", "superseded");
+      return true;
     } catch (error) {
-      status.textContent = error.message || "Could not enable notifications.";
+      failIntent(intent, error);
+      throw error;
     } finally {
-      completeIntent(intent);
       userActionInProgress = false;
       setBusy(false);
       refreshState({ preserveStatus: true, skipReconciliation: true }).catch(function () {});
     }
+  }
+
+  async function enableNotifications() {
+    var thresholds = selectedThresholds();
+    var radarRules = desiredRadarRules();
+    if (!thresholds.length && !radarRules.rules.length) {
+      status.textContent = "Select at least one heat level first.";
+      return;
+    }
+    var intent;
+    try {
+      intent = beginIntent("enable", thresholds, [], radarRules, null, true);
+      await runEnableIntent(intent, true);
+      selectionsDirty = false;
+      status.textContent = thresholds.length
+        ? "Notifications enabled for " + thresholds.length + " heat level" + (thresholds.length === 1 ? "." : "s.")
+        : "Deal Radar notifications are enabled.";
+    } catch (error) {
+      status.textContent = error.message || "Could not enable notifications.";
+    }
+  }
+
+  async function saveRadarRules(remoteEnvelope, options) {
+    var radarRules = validateRadarRules(remoteEnvelope);
+    if (options === undefined) options = {};
+    if (!isPlainObject(options) || Object.keys(options).some(function (key) { return key !== "allowPermissionPrompt"; }) ||
+        Object.prototype.hasOwnProperty.call(options, "allowPermissionPrompt") &&
+          typeof options.allowPermissionPrompt !== "boolean") {
+      throw new TypeError("Invalid Deal Radar save options.");
+    }
+    var allowPermissionPrompt = options.allowPermissionPrompt === true;
+    var thresholds = desiredThresholds();
+    if (!thresholds.length && !radarRules.rules.length) {
+      await disableNotifications();
+      return publishPublicState();
+    }
+    var priorIntent = readIntent();
+    var enrollmentAuthorized = allowPermissionPrompt || Boolean(
+      priorIntent && priorIntent.kind === "enable" && priorIntent.enrollmentAuthorized === true
+    );
+    var intent = beginIntent("enable", thresholds, [], radarRules, null, enrollmentAuthorized);
+    try {
+      await runEnableIntent(intent, allowPermissionPrompt);
+    } catch (_error) {
+      // The public contract returns sanitized state. Callers never receive raw
+      // service failures, credentials, or endpoint details.
+    }
+    return publishPublicState();
   }
 
   async function disableNotifications() {
@@ -591,7 +963,8 @@
         });
       }
     });
-    var intent = beginIntent("disable", [], cleanupCredentials);
+    var priorRadarRules = acknowledgedRadarRules();
+    var intent = beginIntent("disable", [], cleanupCredentials, EMPTY_RADAR_RULES, priorRadarRules);
     installationGeneration += 1;
     userActionInProgress = true;
     setBusy(true);
@@ -603,13 +976,24 @@
     localStorage.removeItem(PROVISIONAL_STORAGE_KEY);
     applyThresholds([]);
     selectionsDirty = false;
-    status.textContent = "Notifications are off.";
+    status.textContent = cleanupCredentials.length
+      ? "Alert change pending \u2014 your previous alert settings may still be active."
+      : "Notifications are off.";
 
     // Keep local cleanup immediate. The origin-wide lock makes remote cleanup
     // run after any older repair and re-read credentials that repair produced.
     // A newer Enable action cannot inspect PushManager until this local
     // unsubscribe has settled because cleanup holds the shared mutation lock.
     var remoteRequest = cleanupDisableIntent(intent, localCleanupSettled);
+    remoteRequest.then(function (result) {
+      status.textContent = result.disabled
+        ? "Notifications are off."
+        : "Alert change pending \u2014 your previous alert settings may still be active.";
+      publishPublicState();
+    }).catch(function (error) {
+      failIntent(intent, error);
+      status.textContent = "Alert change pending \u2014 your previous alert settings may still be active.";
+    });
     try {
       try {
         var registration = isSupported() ? await navigator.serviceWorker.getRegistration() : null;
@@ -633,7 +1017,8 @@
         if (!remoteResult.disabled) throw firstError || remoteResult.error || new Error("Could not disable notifications.");
       }
     } catch (error) {
-      status.textContent = error.message || "Could not disable notifications.";
+      failIntent(intent, error);
+      status.textContent = "Alert change pending \u2014 your previous alert settings may still be active.";
     } finally {
       userActionInProgress = false;
       setBusy(false);
@@ -648,6 +1033,13 @@
     platformNote.hidden = false;
     platformNote.textContent = "This browser does not support Web Push notifications.";
   }
+
+  window.DealNotifications = Object.freeze({
+    getPublicState: function () { return lastPublicState || publishPublicState(); },
+    subscribeState: subscribePublicState,
+    saveRadarRules: saveRadarRules,
+  });
+  publishPublicState();
 
   openButton.addEventListener("click", function () {
     if (typeof dialog.showModal === "function") dialog.showModal();
@@ -669,6 +1061,13 @@
   refreshState().catch(function () {});
 
   if (typeof module !== "undefined") {
-    module.exports = { normalizeThresholds: normalizeThresholds, base64UrlToUint8Array: base64UrlToUint8Array };
+    module.exports = {
+      normalizeThresholds: normalizeThresholds,
+      base64UrlToUint8Array: base64UrlToUint8Array,
+      validateRadarRules: validateRadarRules,
+      utf8ByteLength: utf8ByteLength,
+      isJsonbCompatibleText: isJsonbCompatibleText,
+      jsonbTextByteLength: jsonbTextByteLength,
+    };
   }
 })();
