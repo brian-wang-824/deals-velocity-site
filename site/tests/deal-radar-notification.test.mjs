@@ -181,8 +181,8 @@ const oversizedDeal = deal({
 });
 const boundedPayload = notificationPayload(oversizedDeal, { source: "radar", matched_rule_count: 1 });
 assert.ok(payloadByteLength(boundedPayload) <= MAX_PUSH_PAYLOAD_BYTES);
-assert.equal(boundedPayload.title, "HOT: Deal alert");
-assert.equal(boundedPayload.body, "Matches your Deal Radar.");
+assert.equal(boundedPayload.title, "HOT: Order Up!");
+assert.equal(boundedPayload.body, "Keep Tabs found a match.");
 assert.equal(boundedPayload.url, "/");
 assert.equal(boundedPayload.icon, "/icons/app-icon-192.png");
 assert.equal(boundedPayload.tag, "deal-alert:hot");

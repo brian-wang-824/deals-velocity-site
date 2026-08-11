@@ -72,7 +72,7 @@
         </select>
 
         <button id="notification-settings-button" type="button" class="rail-notification-button" aria-haspopup="dialog">
-          Alerts
+          Deal Bell
         </button>
       </div>
     </div>
@@ -90,12 +90,12 @@
     <form method="dialog" class="notification-dialog-shell">
       <div class="notification-dialog-header">
         <div>
-          <p class="notification-kicker">Ticket alerts</p>
-          <h2 id="notification-title">Choose your heat</h2>
+          <p class="notification-kicker">Ticket notifications</p>
+          <h2 id="notification-title">Choose when the bell rings</h2>
         </div>
         <button type="submit" class="notification-close" aria-label="Close notification settings">&times;</button>
       </div>
-      <p class="notification-intro">Get one alert when a deal first reaches any heat level you select.</p>
+      <p class="notification-intro">Get one notification when a deal first reaches any heat level you select.</p>
       <fieldset id="notification-thresholds" class="notification-thresholds">
         <legend class="sr-only">Heat levels</legend>
         <label><input type="checkbox" value="warming" /> <span>Warming</span></label>
@@ -106,10 +106,10 @@
         <label><input type="checkbox" value="inferno" /> <span>Inferno</span></label>
       </fieldset>
       <p id="notification-platform-note" class="notification-platform-note" hidden></p>
-      <p id="notification-status" class="notification-status" role="status" aria-live="polite">Notifications are off.</p>
+      <p id="notification-status" class="notification-status" role="status" aria-live="polite">Deal Bell is off.</p>
       <div class="notification-actions">
         <button id="notification-enable" type="button" class="notification-primary">Enable notifications</button>
-        <button id="notification-disable" type="button" class="notification-secondary" hidden>Disable</button>
+        <button id="notification-disable" type="button" class="notification-secondary" hidden>Turn off Deal Bell</button>
       </div>
     </form>
   </dialog>

@@ -122,7 +122,7 @@
   }
 
   function validateCommonRule(rule, expectedKeys, local) {
-    if (!isPlainObject(rule) || !hasExactKeys(rule, expectedKeys)) throw new TypeError("Invalid Deal Radar rule.");
+    if (!isPlainObject(rule) || !hasExactKeys(rule, expectedKeys)) throw new TypeError("Invalid Keep Tabs rule.");
     if (typeof rule.id !== "string" || !UUID_PATTERN.test(rule.id)) throw new TypeError("Invalid rule ID.");
     if (!validTermList(rule.keywords) || !validTermList(rule.stores) || !validTermList(rule.excludeTerms)) {
       throw new TypeError("Invalid rule terms.");
@@ -149,7 +149,7 @@
   function validateLocalEnvelope(value) {
     if (!isPlainObject(value) || !hasExactKeys(value, LOCAL_ENVELOPE_KEYS) || value.schemaVersion !== 1 ||
         !Array.isArray(value.rules) || value.rules.length > 5) {
-      throw new TypeError("Invalid Deal Radar saved state.");
+      throw new TypeError("Invalid Keep Tabs saved state.");
     }
     var ids = Object.create(null);
     value.rules.forEach(function (rule) {
@@ -162,7 +162,7 @@
       throw new TypeError("Invalid active rule.");
     }
     if (utf8ByteLength(JSON.stringify(value)) > MAX_ENVELOPE_BYTES) {
-      throw new RangeError("Deal Radar saved state is too large.");
+      throw new RangeError("Keep Tabs saved state is too large.");
     }
     return JSON.parse(JSON.stringify(value));
   }
@@ -170,7 +170,7 @@
   function validateRemoteEnvelope(value) {
     if (!isPlainObject(value) || !hasExactKeys(value, ["rules", "version"]) || value.version !== 1 ||
         !Array.isArray(value.rules) || value.rules.length > 5) {
-      throw new TypeError("Invalid Deal Radar remote state.");
+      throw new TypeError("Invalid Keep Tabs remote state.");
     }
     var ids = Object.create(null);
     value.rules.forEach(function (rule) {
@@ -179,7 +179,7 @@
       ids[rule.id] = true;
     });
     if (jsonbTextByteLength(value) > MAX_ENVELOPE_BYTES) {
-      throw new RangeError("Deal Radar remote state is too large.");
+      throw new RangeError("Keep Tabs remote state is too large.");
     }
     return JSON.parse(JSON.stringify(value));
   }
@@ -316,7 +316,7 @@
     stylesheet.href = "/features/deal-radar.css";
     documentObject.head.appendChild(stylesheet);
 
-    var openButton = createElement(documentObject, "button", "rail-notification-button deal-radar-button", "Radar");
+    var openButton = createElement(documentObject, "button", "rail-notification-button deal-radar-button", "Keep Tabs");
     openButton.id = "deal-radar-button";
     openButton.type = "button";
     openButton.setAttribute("aria-haspopup", "dialog");
@@ -329,18 +329,18 @@
     var shell = createElement(documentObject, "div", "deal-radar-shell");
     var header = createElement(documentObject, "div", "deal-radar-header");
     var headingWrap = createElement(documentObject, "div");
-    headingWrap.appendChild(createElement(documentObject, "p", "deal-radar-kicker", "Personal deal monitor"));
-    var title = createElement(documentObject, "h2", "", "My Deal Radar");
+    headingWrap.appendChild(createElement(documentObject, "p", "deal-radar-kicker", "Personal deal watch"));
+    var title = createElement(documentObject, "h2", "", "Keep Tabs on Deals");
     title.id = "deal-radar-title";
     headingWrap.appendChild(title);
     var closeButton = createElement(documentObject, "button", "deal-radar-close", "\u00d7");
     closeButton.type = "button";
-    closeButton.setAttribute("aria-label", "Close My Deal Radar");
+    closeButton.setAttribute("aria-label", "Close Keep Tabs");
     closeButton.setAttribute("data-radar-focus-key", "dialog:close");
     header.appendChild(headingWrap);
     header.appendChild(closeButton);
     shell.appendChild(header);
-    shell.appendChild(createElement(documentObject, "p", "deal-radar-intro", "Save up to five rules, show current matches, and optionally alert at exact heat levels."));
+    shell.appendChild(createElement(documentObject, "p", "deal-radar-intro", "Save up to five rules, show current matches, and optionally ring the Deal Bell at exact heat levels."));
 
     var syncPanel = createElement(documentObject, "div", "deal-radar-sync");
     var syncStatus = createElement(documentObject, "p", "deal-radar-sync-status");
@@ -348,7 +348,7 @@
     syncStatus.setAttribute("role", "status");
     syncStatus.setAttribute("aria-live", "polite");
     syncStatus.setAttribute("tabindex", "-1");
-    var retryButton = createElement(documentObject, "button", "deal-radar-secondary", "Retry alert sync");
+    var retryButton = createElement(documentObject, "button", "deal-radar-secondary", "Retry Deal Bell sync");
     retryButton.type = "button";
     retryButton.hidden = true;
     retryButton.setAttribute("data-radar-focus-key", "sync:retry");
@@ -360,7 +360,7 @@
     var newButton = createElement(documentObject, "button", "deal-radar-primary", "New rule");
     newButton.type = "button";
     newButton.setAttribute("data-radar-focus-key", "toolbar:new");
-    var clearButton = createElement(documentObject, "button", "deal-radar-secondary", "Clear Radar view");
+    var clearButton = createElement(documentObject, "button", "deal-radar-secondary", "Show all tickets");
     clearButton.type = "button";
     clearButton.hidden = true;
     clearButton.setAttribute("data-radar-focus-key", "toolbar:clear");
@@ -373,7 +373,7 @@
     stateNote.setAttribute("aria-live", "polite");
     shell.appendChild(stateNote);
     var ruleList = createElement(documentObject, "ul", "deal-radar-rule-list");
-    ruleList.setAttribute("aria-label", "Saved Deal Radar rules");
+    ruleList.setAttribute("aria-label", "Saved Keep Tabs rules");
     shell.appendChild(ruleList);
 
     var editor = createElement(documentObject, "section", "deal-radar-editor");
@@ -447,10 +447,10 @@
     pushToggle.type = "checkbox";
     pushToggle.id = "deal-radar-push-enabled";
     pushToggleLabel.appendChild(pushToggle);
-    pushToggleLabel.appendChild(createElement(documentObject, "span", "", "Send Web Push for this rule"));
+    pushToggleLabel.appendChild(createElement(documentObject, "span", "", "Ring the Deal Bell for matches"));
     editor.appendChild(pushToggleLabel);
     var notifyFieldset = createElement(documentObject, "fieldset", "deal-radar-notify-levels");
-    notifyFieldset.appendChild(createElement(documentObject, "legend", "", "Notify at exact heat levels"));
+    notifyFieldset.appendChild(createElement(documentObject, "legend", "", "Ring at exact heat levels"));
     var notifyInputs = [];
     HEATS.forEach(function (heat) {
       var label = documentObject.createElement("label");
@@ -571,8 +571,8 @@
       notifyInputs.forEach(function (input) { input.disabled = !supported || !pushToggle.checked; });
       notifyFieldset.disabled = !supported || !pushToggle.checked;
       pushNote.textContent = supported
-        ? "Exact levels only. Enabling push may ask for notification permission."
-        : "Web Push is unavailable here; local saved views still work.";
+        ? "Exact levels only. Turning on the Deal Bell may ask for notification permission."
+        : "Web Push is unavailable here; local Keep Tabs views still work.";
     }
 
     function terminalSyncBlocked(projection, state) {
@@ -583,7 +583,7 @@
 
     function renderSyncState() {
       if (!notificationAdapter || !notificationState) {
-        syncStatus.textContent = "Push sync is unavailable; local Radar views still work.";
+        syncStatus.textContent = "Deal Bell sync is unavailable; local Keep Tabs views still work.";
         retryButton.hidden = true;
         updatePushControls();
         return;
@@ -597,13 +597,13 @@
         !remoteEnvelopesEqual(notificationState.desiredRadarRules, notificationState.acknowledgedRadarRules);
       var terminalBlocked = terminalSyncBlocked(localProjection, notificationState);
       if (diverged || notificationState.syncStatus === "pending" || notificationState.syncStatus === "error") {
-        syncStatus.textContent = "Alert change pending \u2014 your previous alert settings may still be active.";
+        syncStatus.textContent = "Deal Bell change pending \u2014 your previous notification settings may still be active.";
         retryButton.hidden = terminalBlocked;
       } else if (notificationState.enrolled && notificationState.desiredRadarRules.rules.length) {
-        syncStatus.textContent = "Radar alerts are synced for this device.";
+        syncStatus.textContent = "Deal Bell is synced with Keep Tabs.";
         retryButton.hidden = true;
       } else {
-        syncStatus.textContent = "Rules stay on this device until you enable push.";
+        syncStatus.textContent = "Rules stay on this device until you turn on the Deal Bell.";
         retryButton.hidden = true;
       }
       retryButton.disabled = Boolean(notificationState.busy || terminalBlocked);
@@ -666,10 +666,10 @@
       var previousFocusKey = focusKey(documentObject.activeElement);
       clearButton.hidden = viewOwner !== OWNER_ID;
       openButton.setAttribute("aria-pressed", viewOwner === OWNER_ID ? "true" : "false");
-      if (invalidStoredState) stateNote.textContent = "Saved Radar data could not be read. Create a valid rule to replace it.";
+      if (invalidStoredState) stateNote.textContent = "Saved Keep Tabs data could not be read. Create a valid rule to replace it.";
       else if (!envelope.rules.length) stateNote.textContent = "No rules yet. Create one to filter the current deals.";
-      else if (envelope.activeRuleId && viewOwner === null) stateNote.textContent = "Your Radar rule is saved, but its view is not active.";
-      else if (envelope.activeRuleId && viewOwner !== OWNER_ID) stateNote.textContent = "Another feature is controlling the deal list. Your Radar rule is still saved.";
+      else if (envelope.activeRuleId && viewOwner === null) stateNote.textContent = "Your Keep Tabs rule is saved, but its view is not active.";
+      else if (envelope.activeRuleId && viewOwner !== OWNER_ID) stateNote.textContent = "Another feature is controlling the deal list. Your Keep Tabs rule is still saved.";
       else stateNote.textContent = envelope.rules.length + " of 5 rules saved.";
       newButton.disabled = envelope.rules.length >= 5;
 
@@ -684,7 +684,7 @@
         controls.name.textContent = rule.name;
         var count = currentMatches(rule).length;
         var detail = count + " current match" + (count === 1 ? "" : "es");
-        if (rule.notifyAt.length) detail += " \u00b7 push at " + rule.notifyAt.join(", ");
+        if (rule.notifyAt.length) detail += " \u00b7 bell at " + rule.notifyAt.join(", ");
         controls.detail.textContent = detail;
         controls.active.hidden = !(envelope.activeRuleId === rule.id && viewOwner === OWNER_ID);
         ruleList.appendChild(controls.item);

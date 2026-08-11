@@ -72,7 +72,7 @@ async function subscribe(req: Request, body: any) {
       requestedRadarRules = validateRemoteRadarEnvelope(body.radarRules);
     } catch (error) {
       return response({
-        error: "Invalid Deal Radar rules.",
+        error: "Invalid Keep Tabs rules.",
         code: (error as any)?.code || "invalid_radar_rules",
       }, 400);
     }
@@ -97,7 +97,7 @@ async function subscribe(req: Request, body: any) {
     ? requestedRadarRules
     : existing?.radar_rules || { version: 1, rules: [] };
   if (!selected.length && !radarRules.rules.length) {
-    return response({ error: "Select at least one threshold or Deal Radar rule." }, 400);
+    return response({ error: "Select at least one threshold or Keep Tabs rule." }, 400);
   }
   let newSecret: string | null = null;
   if (!existing) {
@@ -129,7 +129,7 @@ async function subscribe(req: Request, body: any) {
     // criteria. Keep operational logging to the provider's stable error code.
     console.error("Could not save push subscription", { code: error.code });
     if (error.code === "23514" && String(error.message || "").includes("valid_radar_rules")) {
-      return response({ error: "Invalid Deal Radar rules.", code: "invalid_radar_rules" }, 400);
+      return response({ error: "Invalid Keep Tabs rules.", code: "invalid_radar_rules" }, 400);
     }
     return response({ error: "Could not save subscription." }, 500);
   }

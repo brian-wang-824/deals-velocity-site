@@ -1,0 +1,131 @@
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+
+const {
+  renderDealCard,
+  renderVoteMetric,
+} = require("../public/app.js");
+
+const deal = {
+  discount_percentage: 70,
+  image_url: "https://example.com/sleeve.jpg",
+  original_price: "$40",
+  posted_time: "2026-08-10T19:56:00Z",
+  price: "$12",
+  store: "Osprey",
+  thread_id: "deal-2",
+  title: '16\" or 14\" Osprey Arcane Laptop Sleeve',
+  url: "https://example.com/deal-2",
+  velocity_label: "hot",
+  vote_delta: 2,
+  votes: 27,
+};
+
+const tallyMarkup = `<span class="tally" aria-label="27 votes">
+    <svg viewBox="0 0 20 14" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <line x1="2" y1="2" x2="2" y2="12" />
+        <line x1="6" y1="2" x2="6" y2="12" />
+        <line x1="10" y1="2" x2="10" y2="12" />
+        <line x1="14" y1="2" x2="14" y2="12" />
+        <line x1="1" y1="12" x2="15" y2="1" />
+      </g>
+    </svg>
+    27
+  </span>`;
+
+assert.strictEqual(renderVoteMetric(deal), tallyMarkup, "the original tally icon and accessible vote count stay exact");
+
+const card = renderDealCard(deal);
+const copyStart = card.indexOf('<div class="ticket-ledger-copy">');
+const titleStart = card.indexOf('class="ticket-name"');
+const sourceStart = card.indexOf('class="ticket-source"');
+const summaryStart = card.indexOf('<div class="ticket-ledger-summary">');
+const priceStart = card.indexOf('class="ticket-price-row');
+const tallyStart = card.indexOf('class="tally"');
+const footStart = card.indexOf('<div class="ticket-foot">');
+const rateStart = card.indexOf('<div class="ticket-rate-row">');
+
+assert.ok(card.includes('<div class="ticket-ledger">'), "the body uses the split-ledger layout");
+assert.ok(copyStart < titleStart && titleStart < sourceStart, "title and source remain grouped in reading order");
+assert.ok(sourceStart < summaryStart, "the summary is the second ledger column");
+assert.ok(summaryStart < priceStart && priceStart < tallyStart, "price and the unchanged tally form the summary column");
+assert.ok(tallyStart < footStart && footStart < rateStart, "the delta footer follows the summary");
+assert.strictEqual((card.match(/class="tally"/g) || []).length, 1, "the tally is rendered exactly once");
+assert.strictEqual((card.match(/<line /g) || []).length, 5, "the five-stroke tally icon is unchanged");
+assert.ok(card.includes('<span class="badge-heat badge-hot">HOT</span>'), "the existing heat stamp markup is preserved");
+assert.strictEqual((card.match(/>HOT</g) || []).length, 1, "heat is not repeated beside the vote count");
+
+const conditionedCard = renderDealCard({
+  ...deal,
+  original_price: null,
+  price: "Extra 10% Off",
+  title: "Prime Members: Extra 10% Off Select Items",
+});
+const conditionedTitleStart = conditionedCard.indexOf('class="ticket-name"');
+const conditionStart = conditionedCard.indexOf('class="ticket-condition"');
+const conditionedSourceStart = conditionedCard.indexOf('class="ticket-source"');
+const conditionedSummaryStart = conditionedCard.indexOf('<div class="ticket-ledger-summary">');
+assert.ok(
+  conditionedTitleStart < conditionStart &&
+    conditionStart < conditionedSourceStart &&
+    conditionedSourceStart < conditionedSummaryStart,
+  "deal conditions stay with descriptive copy instead of crowding the value column",
+);
+assert.doesNotMatch(
+  conditionedCard.slice(conditionedSummaryStart, conditionedCard.indexOf('<div class="ticket-foot">')),
+  /ticket-condition/,
+  "the summary column contains only price and tally information",
+);
+
+const css = fs.readFileSync(path.resolve(__dirname, "../src/input.css"), "utf8");
+assert.match(
+  css,
+  /\.ticket-photo\s*\{[^}]*aspect-ratio:\s*16\s*\/\s*9;/s,
+  "the card image stage uses the compact 16:9 layout",
+);
+assert.match(
+  css,
+  /\.ticket-ledger\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(0,\s*2fr\)\s+minmax\(0,\s*1fr\);/s,
+  "the ledger uses a fluid two-to-one split",
+);
+assert.match(
+  css,
+  /\.ticket-ledger-summary\s*\{[^}]*border-left:\s*1px\s+solid\s+var\(--paper-line\);/s,
+  "the summary column has the subtle ledger rule",
+);
+assert.match(
+  css,
+  /\.ticket-foot\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*margin-top:\s*auto;/s,
+  "delta and Momentum share a wrapping, bottom-aligned footer",
+);
+assert.match(
+  css,
+  /\.ticket-foot\s*>\s*\.momentum-story\s*\{[^}]*flex:/s,
+  "the existing Momentum chart has a bounded footer slot",
+);
+assert.match(
+  css,
+  /\.ticket-tear\s*\{[^}]*height:\s*7px;[^}]*\/\s*8px\s+8px\s+repeat-x/s,
+  "the single top ribbed edge is quieter than before",
+);
+assert.match(
+  css,
+  /\.badge-heat\s*\{[^}]*transform:\s*rotate\(4deg\);[^}]*border:\s*1\.5px\s+solid;/s,
+  "the original stamp treatment remains intact",
+);
+
+const indexHtml = fs.readFileSync(path.resolve(__dirname, "../src/index.html"), "utf8");
+assert.ok(indexHtml.includes("<h1>I'LL HAVE WHAT YOU'RE HAVING</h1>"), "the site title is unchanged");
+assert.ok(
+  indexHtml.includes("<p>The crowd already ordered. We're just counting tickets.</p>"),
+  "the site tagline is unchanged",
+);
+assert.match(
+  indexHtml,
+  /<img src="\/assets\/logo-mark\.svg" alt="" width="28" height="43"\s*\/>/,
+  "the original logo asset is unchanged",
+);
+
+console.log("deal card layout tests passed");

@@ -28,10 +28,10 @@ An empty deployment has no prior observation to compare with. The first successf
 ## Product features
 
 - **Momentum Story** adds a compact, accessible vote-history sparkline to eligible deal cards. The scraper derives sixteen fixed half-hour buckets from the existing bounded eight-hour state; no extra source or browser request is made.
-- **My Deal Radar** lets one browser save and activate up to five accountless rules using keywords, exact stores, exclusions, discount, strict simple-price, and heat criteria. Rules remain local unless the user explicitly enables targeted Web Push for selected exact heat levels.
+- **Keep Tabs** lets one browser save and activate up to five accountless rules using keywords, exact stores, exclusions, discount, strict simple-price, and heat criteria. Rules remain local unless the user explicitly enables targeted Deal Bell notifications for selected exact heat levels.
 - **Since You Were Away** compares the latest snapshot with the last snapshot visibly acknowledged by the same browser. It reports new, heated-up, cooled, and left-frontpage counts plus up to three vote movers; baselines older than 72 hours are silently reseeded.
 
-Radar rules and catch-up baselines are per-browser and do not sync across devices. The app does not claim that a deal which left the frontpage expired or became unavailable.
+Keep Tabs rules and catch-up baselines are per-browser and do not sync across devices. The app does not claim that a deal which left the frontpage expired or became unavailable.
 
 ## Project structure
 
@@ -148,10 +148,10 @@ For Web Push, also set:
 
 The site supports anonymous, per-device Web Push subscriptions for the six heat levels. Supabase stores subscriptions and sends notifications after each successful scrape.
 
-My Deal Radar extends the same private anonymous installation with an optional bounded rule projection. Local rule names never leave the browser, and durable delivery payloads contain only generic source and match-count metadata rather than rule IDs or criteria.
+Keep Tabs extends the same private anonymous installation with an optional bounded rule projection. Local rule names never leave the browser, and durable delivery payloads contain only generic source and match-count metadata rather than rule IDs or criteria.
 
-Deal alerts use high Web Push urgency because they always produce a time-sensitive, user-visible notification.
-They request a 24-hour retention window so an alert delayed by an overnight Android Doze interval remains eligible for delivery, while preventing deals from arriving more than a day stale.
+Deal Bell notifications use high Web Push urgency because they always produce a time-sensitive, user-visible notification.
+They request a 24-hour retention window so a notification delayed by an overnight Android Doze interval remains eligible for delivery, while preventing deals from arriving more than a day stale.
 
 Apply the notification migrations, configure secrets, and deploy the function:
 
@@ -178,7 +178,7 @@ Use this order for a clean cutover without exposing a frontend that cannot retri
 
 After the cutover, Render deploys only when application or configuration source changes. The scrape and data-publication cadence remains every ten minutes without consuming Render pipeline minutes.
 
-### Momentum, Radar, and catch-up release order
+### Momentum, Keep Tabs, and catch-up release order
 
 Do not merge this feature release to the production branch before its backward-compatible Supabase changes are live:
 
@@ -187,7 +187,7 @@ Do not merge this feature release to the production branch before its backward-c
 3. Deploy the updated `notifications` function, then verify one existing threshold-only installation and one controlled targeted-only installation.
 4. Deploy the updated `deal-data` function and prove that it accepts the legacy scraper body before any producer sends `momentum_story`.
 5. Merge and deploy the static feature assets and new scraper producer.
-6. Manually dispatch a scrape and confirm two consecutive successful publications, unchanged broad alerts, expected Radar delivery, and working sparklines.
+6. Manually dispatch a scrape and confirm two consecutive successful publications, unchanged broad Deal Bell notifications, expected Keep Tabs delivery, and working sparklines.
 7. Resume the dispatcher, observe at least one full cadence, and inspect Momentum coverage and serialized sizes after approximately one hour and again after eight hours.
 
-The migration and both Edge Functions are backward-compatible and may precede the browser release. Frontend-first is unsafe: the old notification function cannot faithfully save Radar preferences, and the old deal-data validator rejects snapshots containing `momentum_story`.
+The migration and both Edge Functions are backward-compatible and may precede the browser release. Frontend-first is unsafe: the old notification function cannot faithfully save Keep Tabs preferences, and the old deal-data validator rejects snapshots containing `momentum_story`.

@@ -203,10 +203,21 @@ assert.ok(workerSource.includes('self.addEventListener("push"'));
 assert.ok(workerSource.includes('self.addEventListener("notificationclick"'));
 assert.ok(workerSource.includes("clients.openWindow(url)"));
 assert.ok(workerSource.includes('badge: "/icons/notification-badge.png"'));
+assert.ok(workerSource.includes('payload.title || "Order Up!"'));
+
+const htmlSource = fs.readFileSync(path.join(__dirname, "../src/index.html"), "utf8");
+assert.match(htmlSource, />\s*Deal Bell\s*</);
+assert.ok(htmlSource.includes("Ticket notifications"));
+assert.ok(htmlSource.includes("Choose when the bell rings"));
+assert.ok(htmlSource.includes("Get one notification when a deal first reaches any heat level you select."));
+assert.equal(htmlSource.includes(">Alerts<"), false);
+assert.equal(htmlSource.includes("Ticket alerts"), false);
 
 const notificationsSource = fs.readFileSync(path.join(__dirname, "../public/notifications.js"), "utf8");
 assert.ok(notificationsSource.includes("Notification.requestPermission()"));
 assert.ok(notificationsSource.includes("applicationServerKey"));
 assert.ok(notificationsSource.includes("Select at least one heat level first."));
+assert.ok(notificationsSource.includes("Deal Bell change pending"));
+assert.ok(notificationsSource.includes("Deal Bell is on for this device."));
 
 console.log("app helper tests passed");

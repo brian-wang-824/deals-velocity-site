@@ -160,20 +160,20 @@ function validRemoteRule(value) {
 
 export function validateRemoteRadarEnvelope(value) {
   if (!isPlainObject(value) || !hasExactKeys(value, ["rules", "version"])) {
-    throw new TypeError("Invalid Deal Radar envelope.");
+    throw new TypeError("Invalid Keep Tabs envelope.");
   }
   if (value.version !== 1 || !Array.isArray(value.rules) || value.rules.length > 5) {
-    throw new TypeError("Invalid Deal Radar envelope.");
+    throw new TypeError("Invalid Keep Tabs envelope.");
   }
   const ruleIds = new Set();
   for (const rule of value.rules) {
     if (!validRemoteRule(rule) || ruleIds.has(rule.id)) {
-      throw new TypeError("Invalid Deal Radar rule.");
+      throw new TypeError("Invalid Keep Tabs rule.");
     }
     ruleIds.add(rule.id);
   }
   if (jsonbTextByteLength(value) > MAX_RADAR_ENVELOPE_BYTES) {
-    const error = new RangeError("Deal Radar envelope is too large.");
+    const error = new RangeError("Keep Tabs envelope is too large.");
     error.code = "radar_rules_too_large";
     throw error;
   }
@@ -253,7 +253,7 @@ export function notificationPayload(deal, metadata = {}) {
   const heat = boundedHeatLabel(deal);
   const source = sourceMetadata(metadata.source, metadata.matched_rule_count);
   const normal = {
-    title: `${heat.toUpperCase()}: ${deal?.title || "Deal alert"}`,
+    title: `${heat.toUpperCase()}: ${deal?.title || "Order Up!"}`,
     body: notificationBody(deal || {}),
     url: deal?.url || "/",
     tag: `${String(deal?.thread_id || "deal")}:${heat}`,
@@ -263,10 +263,10 @@ export function notificationPayload(deal, metadata = {}) {
   if (payloadByteLength(normal) <= MAX_PUSH_PAYLOAD_BYTES) return normal;
 
   const genericBody = source.source === "threshold"
-    ? "Tap to view this deal." : "Matches your Deal Radar.";
+    ? "Tap to view this deal." : "Keep Tabs found a match.";
   const generic = {
     ...normal,
-    title: `${heat.toUpperCase()}: Deal alert`,
+    title: `${heat.toUpperCase()}: Order Up!`,
     body: genericBody,
   };
   if (payloadByteLength(generic) <= MAX_PUSH_PAYLOAD_BYTES) return generic;

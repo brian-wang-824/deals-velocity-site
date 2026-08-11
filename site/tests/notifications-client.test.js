@@ -262,7 +262,7 @@ async function testStaleInstallationRecovers() {
     thresholds: ["hot"],
     endpoint: "https://push.test/replacement-1",
   });
-  assert.equal(harness.elements["notification-status"].textContent, "Notifications enabled for 1 heat level.");
+  assert.equal(harness.elements["notification-status"].textContent, "Deal Bell is on for 1 heat level.");
 }
 
 async function testDisableAlwaysCleansUpLocally() {
@@ -291,7 +291,7 @@ async function testDisableAlwaysCleansUpLocally() {
   assert.equal(harness.inputs.every((input) => !input.checked), true);
   assert.equal(
     harness.elements["notification-status"].textContent,
-    "Alert change pending \u2014 your previous alert settings may still be active.",
+    "Deal Bell change pending \u2014 your previous notification settings may still be active.",
     "Disable must not claim remote alerts are off when cleanup was not acknowledged",
   );
   assert.equal(harness.elements["notification-disable"].hidden, true);
@@ -348,7 +348,7 @@ async function testSlowRemoteDisableDoesNotBlockLocalCleanup() {
   assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
   assert.equal(
     harness.elements["notification-status"].textContent,
-    "Alert change pending \u2014 your previous alert settings may still be active.",
+    "Deal Bell change pending \u2014 your previous notification settings may still be active.",
     "local cleanup stays immediate without misreporting the pending remote cleanup",
   );
   pendingDisable.resolve(response(401, {
@@ -403,7 +403,7 @@ async function testOrphanedInstallationCanBeDisabled() {
   await harness.elements["notification-settings-button"].emit("click");
   assert.equal(harness.elements["notification-disable"].hidden, false);
   await flush();
-  assert.equal(harness.elements["notification-status"].textContent, "Alert settings need to be re-enabled on this device.");
+  assert.equal(harness.elements["notification-status"].textContent, "Deal Bell needs to be re-enabled on this device.");
 }
 
 async function runTest(name, callback) {
@@ -446,7 +446,7 @@ async function testRotatedEndpointReconcilesOnLoad() {
     thresholds: ["hot"],
     endpoint: "https://push.test/rotated",
   });
-  assert.equal(harness.elements["notification-status"].textContent, "Notifications are on for this device.");
+  assert.equal(harness.elements["notification-status"].textContent, "Deal Bell is on for this device.");
 }
 
 async function testMissingServerRowWithSameEndpointRecoversOnLoad() {
@@ -480,7 +480,7 @@ async function testMissingServerRowWithSameEndpointRecoversOnLoad() {
     thresholds: ["surging"],
     endpoint: "https://push.test/replacement-1",
   });
-  assert.equal(harness.elements["notification-status"].textContent, "Notifications are on for this device.");
+  assert.equal(harness.elements["notification-status"].textContent, "Deal Bell is on for this device.");
 }
 
 async function testLateReconciliationDoesNotOverwriteSavedThresholds() {
@@ -909,7 +909,7 @@ async function testTimedOutReconciliationReleasesNextSave() {
 
   assert.equal(harness.calls.length, 2);
   assert.deepEqual(JSON.parse(harness.storage.get("deal-alert-installation-v1")).thresholds, ["hot"]);
-  assert.equal(harness.elements["notification-status"].textContent, "Notifications enabled for 1 heat level.");
+  assert.equal(harness.elements["notification-status"].textContent, "Deal Bell is on for 1 heat level.");
 }
 
 function radarRule(keyword = "laptop", id = "11111111-1111-4111-8111-111111111111") {
@@ -970,7 +970,7 @@ async function testRadarJsonbCompatibilityAndBoundaryValidation() {
   for (const incompatible of ["nul\u0000term", "high\uD800", "low\uDC00"]) {
     assert.throws(
       () => harness.helpers.validateRadarRules(radarEnvelope([radarRule(incompatible)])),
-      /Invalid Deal Radar rule/,
+      /Invalid Keep Tabs rule/,
     );
   }
   const validPair = radarEnvelope([radarRule("valid \uD83D\uDE00 pair")]);
@@ -1160,7 +1160,7 @@ async function testFailedFinalRadarClearWarnsAndPreservesLocalRules() {
   assert.equal(storage.get("deal-radar-v1"), localRules, "global cleanup never changes browser-local Radar rules");
   assert.equal(
     harness.elements["notification-status"].textContent,
-    "Alert change pending \u2014 your previous alert settings may still be active.",
+    "Deal Bell change pending \u2014 your previous notification settings may still be active.",
   );
 
   await harness.window.DealNotifications.saveRadarRules(radarEnvelope([]), { allowPermissionPrompt: false });
@@ -1409,7 +1409,7 @@ async function testInvalidRemoteRuleNeverStartsAnIntent() {
   const invalid = radarEnvelope([Object.assign(radarRule(), { name: "must stay local" })]);
   await assert.rejects(
     harness.window.DealNotifications.saveRadarRules(invalid, { allowPermissionPrompt: true }),
-    /Invalid Deal Radar rule/,
+    /Invalid Keep Tabs rule/,
   );
   assert.equal(harness.calls.length, 0);
   assert.equal(harness.storage.has("deal-alert-notification-intent-v1"), false);

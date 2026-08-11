@@ -105,7 +105,7 @@ function envelopeAtJsonbBytes(measure, target) {
 
   assert.throws(
     () => browserRadar.validateLocalEnvelope(Object.assign(localEnvelope(), { future: true })),
-    /Invalid Deal Radar saved state/,
+    /Invalid Keep Tabs saved state/,
   );
   assert.throws(
     () => browserRadar.validateLocalEnvelope(localEnvelope([localRule({ name: " laptop " })])),
@@ -119,7 +119,7 @@ function envelopeAtJsonbBytes(measure, target) {
     () => browserRadar.validateLocalEnvelope(localEnvelope(Array.from({ length: 6 }, (_, index) =>
       localRule({ id: `${index}0000000-0000-4000-8000-000000000000`, name: `Rule ${index}` })
     ), null)),
-    /Invalid Deal Radar saved state/,
+    /Invalid Keep Tabs saved state/,
   );
   assert.throws(
     () => browserRadar.validateLocalEnvelope(localEnvelope([localRule({
@@ -259,7 +259,13 @@ function envelopeAtJsonbBytes(measure, target) {
   assert.equal(source.includes("innerHTML"), false, "rule content is rendered through textContent-owned nodes");
   assert.match(source, /aria-labelledby/);
   assert.match(source, /role", "alert/);
-  assert.match(source, /Alert change pending/);
+  assert.match(source, /"Keep Tabs"/);
+  assert.match(source, /"Keep Tabs on Deals"/);
+  assert.match(source, /"Ring the Deal Bell for matches"/);
+  assert.match(source, /Deal Bell change pending/);
+  assert.equal(source.includes("My Deal Radar"), false);
+  assert.equal(source.includes("Clear Radar view"), false);
+  assert.equal(source.includes("Radar alerts are synced"), false);
   assert.match(css, /@media \(max-width: 620px\)/);
   assert.match(css, /focus-visible/);
   assert.match(css, /prefers-reduced-motion/);

@@ -1,7 +1,7 @@
 self.addEventListener("push", function (event) {
   var payload = {};
   try { payload = event.data ? event.data.json() : {}; } catch (_err) { payload = {}; }
-  var title = payload.title || "Deal velocity alert";
+  var title = payload.title || "Order Up!";
   event.waitUntil(self.registration.showNotification(title, {
     body: payload.body || "A deal reached one of your selected heat levels.",
     icon: payload.icon || "/icons/app-icon-192.png",

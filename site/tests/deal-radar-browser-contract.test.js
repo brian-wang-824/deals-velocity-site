@@ -362,6 +362,8 @@ async function flush() {
   const firstId = "11111111-1111-4111-8111-111111111111";
   const secondId = "22222222-2222-4222-8222-222222222222";
   const open = harness.document.getElementById("deal-radar-button");
+  assert.equal(open.textContent, "Keep Tabs");
+  assert.equal(harness.document.getElementById("deal-radar-title").textContent, "Keep Tabs on Deals");
   await open.click();
 
   const show = byFocusKey(harness, `rule:${firstId}:show`);
@@ -383,12 +385,12 @@ async function flush() {
     [harness.document.body],
     (element) => element.className === "deal-radar-state-note",
   );
-  assert.equal(stateNote.textContent, "Another feature is controlling the deal list. Your Radar rule is still saved.");
+  assert.equal(stateNote.textContent, "Another feature is controlling the deal list. Your Keep Tabs rule is still saved.");
   harness.emitOwner(null);
   assert.equal(harness.currentOwner(), null);
   assert.equal(
     stateNote.textContent,
-    "Your Radar rule is saved, but its view is not active.",
+    "Your Keep Tabs rule is saved, but its view is not active.",
     "a cleared external view reports Radar as inactive instead of attributing control to another feature",
   );
   harness.emitSnapshot({
@@ -489,7 +491,7 @@ async function flush() {
     await flush();
     assert.equal(
       corrupt.document.getElementById("deal-radar-sync-status").textContent,
-      "Alert change pending \u2014 your previous alert settings may still be active.",
+      "Deal Bell change pending \u2014 your previous notification settings may still be active.",
     );
     assert.equal(byFocusKey(corrupt, "sync:retry").hidden, false);
 
@@ -497,7 +499,7 @@ async function flush() {
     assert.equal(restartedClear.window.__saveCalls, 1, "restart reconciles the valid replacement without losing its warning");
     assert.equal(
       restartedClear.document.getElementById("deal-radar-sync-status").textContent,
-      "Alert change pending \u2014 your previous alert settings may still be active.",
+      "Deal Bell change pending \u2014 your previous notification settings may still be active.",
     );
     restartedClear.window.DealNotifications.__resolve(JSON.stringify(failedClearState));
     await flush();
@@ -510,7 +512,7 @@ async function flush() {
     await flush();
     assert.notEqual(
       restartedClear.document.getElementById("deal-radar-sync-status").textContent,
-      "Alert change pending \u2014 your previous alert settings may still be active.",
+      "Deal Bell change pending \u2014 your previous notification settings may still be active.",
     );
 
     const afterClearRestart = createHarness({ storage: corruptStorage, notificationState: clearedState });
@@ -518,7 +520,7 @@ async function flush() {
     assert.equal(afterClearRestart.window.__saveCalls, 0);
     assert.notEqual(
       afterClearRestart.document.getElementById("deal-radar-sync-status").textContent,
-      "Alert change pending \u2014 your previous alert settings may still be active.",
+      "Deal Bell change pending \u2014 your previous notification settings may still be active.",
     );
   }
 

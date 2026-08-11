@@ -129,7 +129,7 @@
 
   function validateRadarRules(value) {
     if (!isPlainObject(value) || !hasExactKeys(value, ["rules", "version"]) || value.version !== 1 ||
-        !Array.isArray(value.rules) || value.rules.length > 5) throw new TypeError("Invalid Deal Radar rules.");
+        !Array.isArray(value.rules) || value.rules.length > 5) throw new TypeError("Invalid Keep Tabs rules.");
     var ids = Object.create(null);
     value.rules.forEach(function (rule) {
       if (!isPlainObject(rule) || !hasExactKeys(rule, RADAR_RULE_KEYS) ||
@@ -140,19 +140,19 @@
             rule.maxSimplePriceCents >= 0 && rule.maxSimplePriceCents <= 100000000) ||
           !(rule.minDiscountTenths === null || Number.isInteger(rule.minDiscountTenths) &&
             rule.minDiscountTenths >= 1 && rule.minDiscountTenths <= 1000)) {
-        throw new TypeError("Invalid Deal Radar rule.");
+        throw new TypeError("Invalid Keep Tabs rule.");
       }
       var notifyAt = normalizeThresholds(rule.notifyAt);
       if (!rule.notifyAt.length || notifyAt.length !== rule.notifyAt.length ||
           !notifyAt.every(function (heat, index) { return heat === rule.notifyAt[index]; }) ||
           !(rule.keywords.length || rule.stores.length || rule.excludeTerms.length ||
             rule.maxSimplePriceCents !== null || rule.minDiscountTenths !== null)) {
-        throw new TypeError("Invalid Deal Radar rule.");
+        throw new TypeError("Invalid Keep Tabs rule.");
       }
       ids[rule.id] = true;
     });
     if (jsonbTextByteLength(value) > MAX_RADAR_ENVELOPE_BYTES) {
-      var error = new RangeError("Deal Radar rules are too large.");
+      var error = new RangeError("Keep Tabs rules are too large.");
       error.code = "radar_rules_too_large";
       throw error;
     }
@@ -532,16 +532,16 @@
     var publicState = publishPublicState();
     if (!(options && options.preserveStatus)) {
       status.textContent = disablePending || publicState.syncStatus !== "synced"
-        ? "Alert change pending \u2014 your previous alert settings may still be active."
+        ? "Deal Bell change pending \u2014 your previous notification settings may still be active."
         : reconciliationError
-        ? "Alert settings could not be synced. Open this panel while online to retry."
+        ? "Deal Bell settings could not be synced. Open this panel while online to retry."
         : active
-          ? "Notifications are on for this device."
+          ? "Deal Bell is on for this device."
           : Notification.permission === "denied"
           ? "Notifications are blocked in your browser settings."
           : installation
-            ? "Alert settings need to be re-enabled on this device."
-            : "Notifications are off.";
+            ? "Deal Bell needs to be re-enabled on this device."
+            : "Deal Bell is off.";
     }
   }
 
@@ -723,7 +723,7 @@
       var radarRules = operationIntent && operationIntent.kind === "enable"
         ? validateRadarRules(operationIntent.radarRules)
         : radarRulesForInstallation(currentInstallation);
-      if (!selected.length && !radarRules.rules.length) throw new Error("Stored alert settings are incomplete.");
+      if (!selected.length && !radarRules.rules.length) throw new Error("Stored notification settings are incomplete.");
       var result;
       try {
         result = await api("/subscribe", {
@@ -914,10 +914,10 @@
       await runEnableIntent(intent, true);
       selectionsDirty = false;
       status.textContent = thresholds.length
-        ? "Notifications enabled for " + thresholds.length + " heat level" + (thresholds.length === 1 ? "." : "s.")
-        : "Deal Radar notifications are enabled.";
+        ? "Deal Bell is on for " + thresholds.length + " heat level" + (thresholds.length === 1 ? "." : "s.")
+        : "Deal Bell is on for your Keep Tabs rules.";
     } catch (error) {
-      status.textContent = error.message || "Could not enable notifications.";
+      status.textContent = error.message || "Could not turn on Deal Bell.";
     }
   }
 
@@ -927,7 +927,7 @@
     if (!isPlainObject(options) || Object.keys(options).some(function (key) { return key !== "allowPermissionPrompt"; }) ||
         Object.prototype.hasOwnProperty.call(options, "allowPermissionPrompt") &&
           typeof options.allowPermissionPrompt !== "boolean") {
-      throw new TypeError("Invalid Deal Radar save options.");
+      throw new TypeError("Invalid Keep Tabs save options.");
     }
     var allowPermissionPrompt = options.allowPermissionPrompt === true;
     var thresholds = desiredThresholds();
@@ -977,8 +977,8 @@
     applyThresholds([]);
     selectionsDirty = false;
     status.textContent = cleanupCredentials.length
-      ? "Alert change pending \u2014 your previous alert settings may still be active."
-      : "Notifications are off.";
+      ? "Deal Bell change pending \u2014 your previous notification settings may still be active."
+      : "Deal Bell is off.";
 
     // Keep local cleanup immediate. The origin-wide lock makes remote cleanup
     // run after any older repair and re-read credentials that repair produced.
@@ -987,12 +987,12 @@
     var remoteRequest = cleanupDisableIntent(intent, localCleanupSettled);
     remoteRequest.then(function (result) {
       status.textContent = result.disabled
-        ? "Notifications are off."
-        : "Alert change pending \u2014 your previous alert settings may still be active.";
+        ? "Deal Bell is off."
+        : "Deal Bell change pending \u2014 your previous notification settings may still be active.";
       publishPublicState();
     }).catch(function (error) {
       failIntent(intent, error);
-      status.textContent = "Alert change pending \u2014 your previous alert settings may still be active.";
+      status.textContent = "Deal Bell change pending \u2014 your previous notification settings may still be active.";
     });
     try {
       try {
@@ -1018,7 +1018,7 @@
       }
     } catch (error) {
       failIntent(intent, error);
-      status.textContent = "Alert change pending \u2014 your previous alert settings may still be active.";
+      status.textContent = "Deal Bell change pending \u2014 your previous notification settings may still be active.";
     } finally {
       userActionInProgress = false;
       setBusy(false);

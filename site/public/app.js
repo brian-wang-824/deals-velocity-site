@@ -237,13 +237,13 @@ function renderDealHeat(d) {
   return renderVelocityHeat(d.velocity_label);
 }
 
-function renderPriceLine(d, discount) {
+function renderPriceLine(d, discount, includeCondition = true) {
   const display = classifyPrice(d.price);
   const currentPrice = escapeHtml(display.value);
   const referencePrice = display.kind === "price" && d.original_price
     ? escapeHtml(d.original_price)
     : "";
-  const condition = renderConditionLine(d);
+  const condition = includeCondition ? renderConditionLine(d) : "";
 
   return `
     <div class="ticket-price-row ticket-price-row-${display.kind}">
@@ -334,6 +334,7 @@ function renderDeals() {
 
 function renderDealCard(d) {
   const discount = formatDiscount(d.discount_percentage);
+  const condition = renderConditionLine(d);
 
   return `
     <article class="ticket" data-thread-id="${escapeHtml(d.thread_id)}">
@@ -343,15 +344,20 @@ function renderDealCard(d) {
         <img src="${escapeHtml(d.image_url || "")}" alt="" loading="lazy" />
       </div>
       <div class="ticket-body">
-        <a href="${escapeHtml(d.url)}" target="_blank" rel="noopener" class="ticket-name">
-          ${escapeHtml(d.title)}
-        </a>
-        ${renderPriceLine(d, discount)}
-        <div class="ticket-foot">
-          <div class="ticket-meta-row">
+        <div class="ticket-ledger">
+          <div class="ticket-ledger-copy">
+            <a href="${escapeHtml(d.url)}" target="_blank" rel="noopener" class="ticket-name">
+              ${escapeHtml(d.title)}
+            </a>
+            ${condition}
             <span class="ticket-source">${escapeHtml(d.store || "Unknown store")} · ${renderPostedTime(d)}</span>
+          </div>
+          <div class="ticket-ledger-summary">
+            ${renderPriceLine(d, discount, false)}
             ${renderVoteMetric(d)}
           </div>
+        </div>
+        <div class="ticket-foot">
           <div class="ticket-rate-row">
             ${renderTallyDelta(d)}
           </div>
@@ -1057,9 +1063,11 @@ if (typeof module !== "undefined") {
     filterDealsByPostedWindow,
     getDealCondition,
     getPostTimeMs,
+    renderDealCard,
     renderDealHeat,
     renderTallyDelta,
     renderVelocityHeat,
+    renderVoteMetric,
     sortDealsByNewest,
     sortDealsByDiscount,
     buildSnapshotUrl,
