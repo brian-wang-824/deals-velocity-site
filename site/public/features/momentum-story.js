@@ -13,8 +13,12 @@
   var SVG_NAMESPACE = "http://www.w3.org/2000/svg";
   var BUCKET_COUNT = 16;
   var VIEWBOX_WIDTH = 160;
-  var VIEWBOX_HEIGHT = 24;
-  var PADDING = 2;
+  var VIEWBOX_HEIGHT = 64;
+  var PADDING = 4;
+  var BASELINE_Y = 52;
+  var MIN_POSITIVE_SCALE = 2;
+  var MIN_NEGATIVE_SCALE = 1;
+  var SCALE_PERCENTILE = 0.9;
   var SAFE_INTEGER_LIMIT = 9007199254740991;
   var titleSequence = 0;
 
@@ -43,58 +47,135 @@
     return values;
   }
 
-  function buildChartModel(values) {
+  function deriveIntervalSeries(values) {
     if (!Array.isArray(values) || values.length !== BUCKET_COUNT) return null;
 
     var observed = [];
-    var minimum = Infinity;
-    var maximum = -Infinity;
     var index;
     for (index = 0; index < values.length; index += 1) {
       var value = values[index];
       if (value === null) continue;
       if (!isSafeInteger(value)) return null;
       observed.push({ index: index, value: value });
-      if (value < minimum) minimum = value;
-      if (value > maximum) maximum = value;
     }
     if (observed.length < 2) return null;
 
-    var usableWidth = VIEWBOX_WIDTH - 2 * PADDING;
-    var usableHeight = VIEWBOX_HEIGHT - 2 * PADDING;
-    var points = [];
-    for (index = 0; index < observed.length; index += 1) {
-      var sample = observed[index];
-      var x = PADDING + (sample.index / (BUCKET_COUNT - 1)) * usableWidth;
-      var y = VIEWBOX_HEIGHT / 2;
-      if (maximum !== minimum) {
-        y = PADDING + ((maximum - sample.value) / (maximum - minimum)) * usableHeight;
+    var intervals = [];
+    for (index = 1; index < values.length; index += 1) {
+      if (values[index - 1] === null || values[index] === null) continue;
+      var change = values[index] - values[index - 1];
+      if (!isFinite(change)) return null;
+      intervals.push({ index: index, change: change });
+    }
+    if (!intervals.length) return null;
+
+    return {
+      firstValue: observed[0].value,
+      latestValue: observed[observed.length - 1].value,
+      observedCount: observed.length,
+      intervals: intervals,
+    };
+  }
+
+  function percentileScale(values, minimum) {
+    if (!values.length) return minimum;
+    var sorted = values.slice().sort(function sortNumbers(left, right) {
+      return left - right;
+    });
+    var percentileIndex = Math.max(0, Math.ceil(sorted.length * SCALE_PERCENTILE) - 1);
+    return Math.max(minimum, sorted[percentileIndex]);
+  }
+
+  function buildSharedScale(seriesList) {
+    var positive = [];
+    var negative = [];
+    if (!Array.isArray(seriesList)) seriesList = [];
+    for (var seriesIndex = 0; seriesIndex < seriesList.length; seriesIndex += 1) {
+      var derived = deriveIntervalSeries(seriesList[seriesIndex]);
+      if (!derived) continue;
+      for (var intervalIndex = 0; intervalIndex < derived.intervals.length; intervalIndex += 1) {
+        var change = derived.intervals[intervalIndex].change;
+        if (change > 0) positive.push(change);
+        if (change < 0) negative.push(Math.abs(change));
       }
-      if (!isFinite(x) || !isFinite(y)) return null;
-      points.push({ index: sample.index, value: sample.value, x: x, y: y });
+    }
+    return {
+      positive: percentileScale(positive, MIN_POSITIVE_SCALE),
+      negative: percentileScale(negative, MIN_NEGATIVE_SCALE),
+    };
+  }
+
+  function yForChange(change, scale) {
+    if (change >= 0) {
+      var positiveRatio = Math.min(change / scale.positive, 1);
+      return BASELINE_Y - positiveRatio * (BASELINE_Y - PADDING);
+    }
+    var negativeRatio = Math.min(Math.abs(change) / scale.negative, 1);
+    return BASELINE_Y + negativeRatio * (VIEWBOX_HEIGHT - PADDING - BASELINE_Y);
+  }
+
+  function buildChartModel(values, sharedScale) {
+    var derived = deriveIntervalSeries(values);
+    if (!derived) return null;
+
+    var scale = sharedScale;
+    if (
+      !scale
+      || typeof scale !== "object"
+      || !isFinite(scale.positive)
+      || scale.positive <= 0
+      || !isFinite(scale.negative)
+      || scale.negative <= 0
+    ) {
+      scale = buildSharedScale([values]);
+    }
+
+    var usableWidth = VIEWBOX_WIDTH - 2 * PADDING;
+    var intervals = [];
+    var intervalByIndex = Object.create(null);
+    var minimumChange = Infinity;
+    var maximumChange = -Infinity;
+    for (var index = 0; index < derived.intervals.length; index += 1) {
+      var rawInterval = derived.intervals[index];
+      var xStart = PADDING + ((rawInterval.index - 1) / (BUCKET_COUNT - 1)) * usableWidth;
+      var xEnd = PADDING + (rawInterval.index / (BUCKET_COUNT - 1)) * usableWidth;
+      var y = yForChange(rawInterval.change, scale);
+      if (!isFinite(xStart) || !isFinite(xEnd) || !isFinite(y)) return null;
+      var interval = {
+        index: rawInterval.index,
+        change: rawInterval.change,
+        xStart: xStart,
+        xEnd: xEnd,
+        y: y,
+      };
+      intervals.push(interval);
+      intervalByIndex[interval.index] = interval;
+      if (interval.change < minimumChange) minimumChange = interval.change;
+      if (interval.change > maximumChange) maximumChange = interval.change;
     }
 
     var segments = [];
     var segment = [];
-    var pointByIndex = Object.create(null);
-    for (index = 0; index < points.length; index += 1) {
-      pointByIndex[points[index].index] = points[index];
-    }
-    for (index = 0; index < values.length; index += 1) {
-      if (values[index] === null) {
+    for (index = 1; index < BUCKET_COUNT; index += 1) {
+      if (!intervalByIndex[index]) {
         if (segment.length) segments.push(segment);
         segment = [];
       } else {
-        segment.push(pointByIndex[index]);
+        segment.push(intervalByIndex[index]);
       }
     }
     if (segment.length) segments.push(segment);
 
     return {
-      firstValue: points[0].value,
-      latestValue: points[points.length - 1].value,
-      observedCount: points.length,
-      points: points,
+      baselineY: BASELINE_Y,
+      firstValue: derived.firstValue,
+      intervalCount: intervals.length,
+      intervals: intervals,
+      latestChange: intervals[intervals.length - 1].change,
+      latestValue: derived.latestValue,
+      maximumChange: maximumChange,
+      minimumChange: minimumChange,
+      observedCount: derived.observedCount,
       segments: segments,
     };
   }
@@ -104,14 +185,50 @@
     return String(rounded === 0 ? 0 : rounded);
   }
 
+  function signedNumber(value) {
+    return (value > 0 ? "+" : "") + String(value);
+  }
+
   function accessibleTitle(model) {
-    return "Vote history over up to 8 hours, from "
+    var tallyWord = Math.abs(model.latestChange) === 1 ? "tally" : "tallies";
+    return "Vote gain cadence over up to 8 hours: total votes moved from "
       + model.firstValue
       + " to "
       + model.latestValue
-      + " votes, "
-      + model.observedCount
-      + " of 16 intervals observed.";
+      + "; most recent observed interval changed by "
+      + signedNumber(model.latestChange)
+      + " "
+      + tallyWord
+      + "; "
+      + model.intervalCount
+      + " of 15 intervals observed.";
+  }
+
+  function stepLineCommands(segment) {
+    var commands = [
+      "M " + formatCoordinate(segment[0].xStart) + " " + formatCoordinate(segment[0].y),
+      "H " + formatCoordinate(segment[0].xEnd),
+    ];
+    for (var index = 1; index < segment.length; index += 1) {
+      commands.push("V " + formatCoordinate(segment[index].y));
+      commands.push("H " + formatCoordinate(segment[index].xEnd));
+    }
+    return commands.join(" ");
+  }
+
+  function stepAreaCommands(segment, baselineY) {
+    var commands = [
+      "M " + formatCoordinate(segment[0].xStart) + " " + formatCoordinate(baselineY),
+      "L " + formatCoordinate(segment[0].xStart) + " " + formatCoordinate(segment[0].y),
+      "H " + formatCoordinate(segment[0].xEnd),
+    ];
+    for (var index = 1; index < segment.length; index += 1) {
+      commands.push("V " + formatCoordinate(segment[index].y));
+      commands.push("H " + formatCoordinate(segment[index].xEnd));
+    }
+    commands.push("L " + formatCoordinate(segment[segment.length - 1].xEnd) + " " + formatCoordinate(baselineY));
+    commands.push("Z");
+    return commands.join(" ");
   }
 
   function createChart(documentObject, model, version) {
@@ -131,33 +248,69 @@
     title.textContent = accessibleTitle(model);
     svg.appendChild(title);
 
+    var gradientId = "momentum-story-fill-" + titleSequence;
+    var definitions = documentObject.createElementNS(SVG_NAMESPACE, "defs");
+    var gradient = documentObject.createElementNS(SVG_NAMESPACE, "linearGradient");
+    gradient.setAttribute("id", gradientId);
+    gradient.setAttribute("x1", "0");
+    gradient.setAttribute("x2", "0");
+    gradient.setAttribute("y1", String(PADDING));
+    gradient.setAttribute("y2", String(BASELINE_Y));
+    gradient.setAttribute("gradientUnits", "userSpaceOnUse");
+    var strongStop = documentObject.createElementNS(SVG_NAMESPACE, "stop");
+    strongStop.setAttribute("class", "momentum-story-fill-start");
+    strongStop.setAttribute("offset", "0%");
+    var faintStop = documentObject.createElementNS(SVG_NAMESPACE, "stop");
+    faintStop.setAttribute("class", "momentum-story-fill-end");
+    faintStop.setAttribute("offset", "100%");
+    gradient.appendChild(strongStop);
+    gradient.appendChild(faintStop);
+    definitions.appendChild(gradient);
+    svg.appendChild(definitions);
+
+    var baseline = documentObject.createElementNS(SVG_NAMESPACE, "line");
+    baseline.setAttribute("class", "momentum-story-baseline");
+    baseline.setAttribute("x1", String(PADDING));
+    baseline.setAttribute("x2", String(VIEWBOX_WIDTH - PADDING));
+    baseline.setAttribute("y1", String(BASELINE_Y));
+    baseline.setAttribute("y2", String(BASELINE_Y));
+    baseline.setAttribute("vector-effect", "non-scaling-stroke");
+    svg.appendChild(baseline);
+
+    for (var guideIndex = 0; guideIndex < model.intervals.length; guideIndex += 1) {
+      var guideInterval = model.intervals[guideIndex];
+      var guide = documentObject.createElementNS(SVG_NAMESPACE, "line");
+      guide.setAttribute("class", "momentum-story-guide");
+      guide.setAttribute("x1", formatCoordinate(guideInterval.xEnd));
+      guide.setAttribute("x2", formatCoordinate(guideInterval.xEnd));
+      guide.setAttribute("y1", formatCoordinate(guideInterval.y));
+      guide.setAttribute("y2", formatCoordinate(model.baselineY));
+      guide.setAttribute("vector-effect", "non-scaling-stroke");
+      svg.appendChild(guide);
+    }
+
     for (var segmentIndex = 0; segmentIndex < model.segments.length; segmentIndex += 1) {
       var segment = model.segments[segmentIndex];
-      if (segment.length < 2) continue;
-      var commands = [];
-      for (var pointIndex = 0; pointIndex < segment.length; pointIndex += 1) {
-        var point = segment[pointIndex];
-        commands.push(
-          (pointIndex === 0 ? "M " : "L ")
-            + formatCoordinate(point.x)
-            + " "
-            + formatCoordinate(point.y),
-        );
-      }
+      var area = documentObject.createElementNS(SVG_NAMESPACE, "path");
+      area.setAttribute("class", "momentum-story-area");
+      area.setAttribute("d", stepAreaCommands(segment, model.baselineY));
+      area.setAttribute("fill", "url(#" + gradientId + ")");
+      svg.appendChild(area);
+
       var path = documentObject.createElementNS(SVG_NAMESPACE, "path");
       path.setAttribute("class", "momentum-story-line");
-      path.setAttribute("d", commands.join(" "));
+      path.setAttribute("d", stepLineCommands(segment));
       path.setAttribute("vector-effect", "non-scaling-stroke");
       svg.appendChild(path);
     }
 
-    for (var index = 0; index < model.points.length; index += 1) {
-      var sample = model.points[index];
+    for (var index = 0; index < model.intervals.length; index += 1) {
+      var sample = model.intervals[index];
       var circle = documentObject.createElementNS(SVG_NAMESPACE, "circle");
       circle.setAttribute("class", "momentum-story-point");
-      circle.setAttribute("cx", formatCoordinate(sample.x));
+      circle.setAttribute("cx", formatCoordinate(sample.xEnd));
       circle.setAttribute("cy", formatCoordinate(sample.y));
-      circle.setAttribute("r", "1.7");
+      circle.setAttribute("r", "1.8");
       circle.setAttribute("vector-effect", "non-scaling-stroke");
       svg.appendChild(circle);
     }
@@ -173,19 +326,24 @@
   function enhanceRenderedCards(container, snapshot, documentObject) {
     if (!container || !snapshot || !Array.isArray(snapshot.deals) || !documentObject) return;
 
-    var dealsByThread = Object.create(null);
+    var storiesByThread = Object.create(null);
+    var seriesForScale = [];
     for (var dealIndex = 0; dealIndex < snapshot.deals.length; dealIndex += 1) {
       var deal = snapshot.deals[dealIndex];
-      if (deal && typeof deal.thread_id === "string") dealsByThread[deal.thread_id] = deal;
+      if (!deal || typeof deal.thread_id !== "string") continue;
+      var storyValues = readSparklineVotes(deal);
+      if (!storyValues) continue;
+      storiesByThread[deal.thread_id] = storyValues;
+      seriesForScale.push(storyValues);
     }
+    var sharedScale = buildSharedScale(seriesForScale);
 
     var tickets = container.querySelectorAll("article.ticket[data-thread-id]");
     for (var ticketIndex = 0; ticketIndex < tickets.length; ticketIndex += 1) {
       var ticket = tickets[ticketIndex];
       var existing = ticket.querySelector(".momentum-story");
-      var dealForTicket = dealsByThread[ticket.getAttribute("data-thread-id")];
-      var values = readSparklineVotes(dealForTicket);
-      var model = values ? buildChartModel(values) : null;
+      var values = storiesByThread[ticket.getAttribute("data-thread-id")];
+      var model = values ? buildChartModel(values, sharedScale) : null;
 
       if (!model) {
         if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
@@ -264,6 +422,7 @@
   return {
     accessibleTitle: accessibleTitle,
     buildChartModel: buildChartModel,
+    buildSharedScale: buildSharedScale,
     enhanceRenderedCards: enhanceRenderedCards,
     install: install,
     readSparklineVotes: readSparklineVotes,

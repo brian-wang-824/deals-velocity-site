@@ -1,17 +1,50 @@
 .momentum-story {
   display: block;
-  width: min(48%, 6.75rem);
-  height: 1rem;
-  margin: -0.25rem 0 0 auto;
+  width: min(48%, 8.5rem);
+  height: 3rem;
+  margin: -0.25rem 0 -0.35rem auto;
   overflow: visible;
   color: var(--ketchup-text, #a72518);
+}
+
+.momentum-story-baseline,
+.momentum-story-guide {
+  fill: none;
+  stroke: currentColor;
+  vector-effect: non-scaling-stroke;
+}
+
+.momentum-story-baseline {
+  opacity: 0.22;
+  stroke-dasharray: 2 2;
+  stroke-width: 0.8;
+}
+
+.momentum-story-guide {
+  opacity: 0.14;
+  stroke-dasharray: 1 2;
+  stroke-width: 0.75;
+}
+
+.momentum-story-fill-start {
+  stop-color: currentColor;
+  stop-opacity: 0.18;
+}
+
+.momentum-story-fill-end {
+  stop-color: currentColor;
+  stop-opacity: 0.015;
+}
+
+.momentum-story-area {
+  stroke: none;
 }
 
 .momentum-story-line {
   fill: none;
   stroke: currentColor;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
   stroke-width: 1.75;
 }
 
@@ -22,8 +55,18 @@
 }
 
 @media (forced-colors: active) {
+  .momentum-story-area {
+    fill: none;
+  }
+
+  .momentum-story-baseline,
+  .momentum-story-guide,
   .momentum-story-line {
     stroke: CanvasText;
+  }
+
+  .momentum-story-guide {
+    opacity: 0.45;
   }
 
   .momentum-story-point {

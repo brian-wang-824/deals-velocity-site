@@ -27,7 +27,7 @@ An empty deployment has no prior observation to compare with. The first successf
 
 ## Product features
 
-- **Momentum Story** adds a compact, accessible vote-history sparkline to eligible deal cards. The scraper derives sixteen fixed half-hour buckets from the existing bounded eight-hour state; no extra source or browser request is made.
+- **Momentum Story** adds a compact, accessible vote-gain cadence chart to eligible deal cards. The browser derives adjacent interval gains from sixteen fixed half-hour cumulative buckets built from the existing bounded eight-hour state; no extra source or browser request is made.
 - **Keep Tabs** lets one browser save and activate up to five accountless rules using keywords, exact stores, exclusions, discount, strict simple-price, and heat criteria. Rules remain local unless the user explicitly enables targeted Deal Bell notifications for selected exact heat levels.
 - **Since You Were Away** compares the latest snapshot with the last snapshot visibly acknowledged by the same browser. It reports new, heated-up, cooled, and left-frontpage counts plus up to three vote movers; baselines older than 72 hours are silently reseeded.
 

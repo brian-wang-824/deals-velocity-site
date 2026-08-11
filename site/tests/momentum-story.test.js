@@ -154,6 +154,11 @@ function descriptor(version, deals) {
 }
 
 
+function paddedSeries(values) {
+  return values.concat(Array(16 - values.length).fill(null));
+}
+
+
 function testLocalValidationAndGeometry() {
   const validSeries = [0, 10, null, 5, null, null, null, null, null, null, null, null, null, null, null, 15];
   assert.deepStrictEqual(momentum.readSparklineVotes(deal("1", 15, validSeries)), validSeries);
@@ -170,20 +175,44 @@ function testLocalValidationAndGeometry() {
   ];
   malformed.forEach((item) => assert.strictEqual(momentum.readSparklineVotes(item), null));
 
-  const model = momentum.buildChartModel(validSeries);
-  assert.deepStrictEqual(model.segments.map((segment) => segment.map((point) => point.index)), [
-    [0, 1],
-    [3],
-    [15],
-  ]);
-  assert.strictEqual(model.points.length, 4);
-  model.points.forEach((point) => {
-    assert.ok(Number.isFinite(point.x));
-    assert.ok(Number.isFinite(point.y));
+  const risingSeries = paddedSeries([10, 11, 13, 16]);
+  const flatSeries = paddedSeries([10, 11, 12, 13]);
+  const sharedScale = momentum.buildSharedScale([risingSeries, flatSeries]);
+  const rising = momentum.buildChartModel(risingSeries, sharedScale);
+  assert.deepStrictEqual(rising.intervals.map((interval) => interval.change), [1, 2, 3]);
+  assert.deepStrictEqual(rising.segments.map((segment) => segment.map((interval) => interval.index)), [[1, 2, 3]]);
+  assert.ok(rising.intervals[0].y > rising.intervals[1].y);
+  assert.ok(rising.intervals[1].y > rising.intervals[2].y, "accelerating gains rise visually");
+  rising.intervals.forEach((interval) => {
+    assert.ok(Number.isFinite(interval.xStart));
+    assert.ok(Number.isFinite(interval.xEnd));
+    assert.ok(Number.isFinite(interval.y));
+    assert.ok(interval.xStart < interval.xEnd);
   });
 
-  const flat = momentum.buildChartModel([null, 5, 5, null, null, null, null, null, null, null, null, null, null, null, null, 5]);
-  flat.points.forEach((point) => assert.strictEqual(point.y, 12));
+  const flat = momentum.buildChartModel(flatSeries, sharedScale);
+  flat.intervals.forEach((interval) => assert.strictEqual(interval.y, flat.intervals[0].y));
+  assert.strictEqual(
+    rising.intervals[0].y,
+    flat.intervals[0].y,
+    "equal gains use the same shared vertical position across cards",
+  );
+  const slowing = momentum.buildChartModel(paddedSeries([10, 13, 15, 16]));
+  assert.strictEqual(flat.latestChange, 1);
+  assert.strictEqual(slowing.latestChange, 1, "steady and slowing stories can share the same latest tally change");
+  assert.ok(slowing.intervals[0].y < slowing.intervals[1].y);
+  assert.ok(slowing.intervals[1].y < slowing.intervals[2].y, "slowing gains fall visually");
+
+  const gapped = momentum.buildChartModel(paddedSeries([10, 11, null, 20, 22]));
+  assert.deepStrictEqual(gapped.segments.map((segment) => segment.map((interval) => interval.index)), [[1], [4]]);
+  assert.deepStrictEqual(gapped.intervals.map((interval) => interval.change), [1, 2]);
+
+  const corrected = momentum.buildChartModel(paddedSeries([10, 8, 8, 9]));
+  assert.deepStrictEqual(corrected.intervals.map((interval) => interval.change), [-2, 0, 1]);
+  assert.ok(corrected.intervals[0].y > corrected.baselineY, "downward source corrections remain below zero");
+  assert.strictEqual(corrected.intervals[1].y, corrected.baselineY);
+  assert.ok(corrected.intervals[2].y < corrected.baselineY);
+
   const extreme = momentum.buildChartModel([
     Number.MIN_SAFE_INTEGER,
     Number.MAX_SAFE_INTEGER,
@@ -202,11 +231,17 @@ function testLocalValidationAndGeometry() {
     null,
     Number.MIN_SAFE_INTEGER,
   ]);
-  extreme.points.forEach((point) => {
-    assert.ok(Number.isFinite(point.x));
-    assert.ok(Number.isFinite(point.y));
+  extreme.intervals.forEach((interval) => {
+    assert.ok(Number.isFinite(interval.xStart));
+    assert.ok(Number.isFinite(interval.xEnd));
+    assert.ok(Number.isFinite(interval.y));
   });
   assert.strictEqual(momentum.buildChartModel(Array(15).fill(null).concat(5)), null);
+  assert.strictEqual(
+    momentum.buildChartModel([1].concat(Array(14).fill(null), 5)),
+    null,
+    "nonadjacent cumulative observations never imply an interval gain",
+  );
 }
 
 
@@ -217,8 +252,8 @@ function testAccessibleTextFreeRenderingAndIdempotence() {
   grid.appendChild(firstTicket);
   grid.appendChild(secondTicket);
   const document = new FakeDocument(grid);
-  const firstSeries = [null, 8, 10, null, 13, null, null, null, null, null, null, null, null, null, null, 101];
-  const secondSeries = [1, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 2];
+  const firstSeries = Array(12).fill(null).concat([95, 96, 98, 101]);
+  const secondSeries = Array(13).fill(null).concat([0, 1, 2]);
   const snapshot = descriptor("a".repeat(64), [
     deal("1", 101, firstSeries),
     deal("2", 2, secondSeries),
@@ -235,10 +270,18 @@ function testAccessibleTextFreeRenderingAndIdempotence() {
     assert.strictEqual(chart.getAttribute("focusable"), "false");
     assert.strictEqual(chart.getAttribute("tabindex"), null);
     assert.strictEqual(descendants(chart, "text").length, 0, "the SVG must not add visible text");
-    assert.ok(descendants(chart, "circle").length >= 2, "every observed sample remains visible");
+    const expectedIntervalCount = Number(descendants(chart, "title")[0].textContent.match(/; (\d+) of 15 intervals/)[1]);
+    assert.strictEqual(descendants(chart, "circle").length, expectedIntervalCount, "every derived interval remains visible");
     descendants(chart, "path").forEach((pathElement) => {
       assert.doesNotMatch(pathElement.getAttribute("d"), /NaN|Infinity/);
     });
+    const classes = descendants(chart, "path").map((pathElement) => pathElement.getAttribute("class"));
+    assert.ok(classes.includes("momentum-story-area"), "the chart includes the subtle stepped area");
+    assert.ok(classes.includes("momentum-story-line"), "the chart includes the stepped outline");
+    const line = descendants(chart, "path").find((pathElement) => pathElement.getAttribute("class") === "momentum-story-line");
+    assert.match(line.getAttribute("d"), /\bH\b/);
+    assert.match(line.getAttribute("d"), /\bV\b/);
+    assert.doesNotMatch(line.getAttribute("d"), /\bL\b/, "the cadence outline uses steps rather than diagonals");
     const foot = item.querySelector(".ticket-rate-row").parentNode;
     assert.strictEqual(foot.children[2], chart, "the chart sits immediately below the tally-delta row");
   }
@@ -247,7 +290,7 @@ function testAccessibleTextFreeRenderingAndIdempotence() {
   const firstTitle = descendants(firstChart, "title")[0];
   assert.strictEqual(
     firstTitle.textContent,
-    "Vote history over up to 8 hours, from 8 to 101 votes, 4 of 16 intervals observed.",
+    "Vote gain cadence over up to 8 hours: total votes moved from 95 to 101; most recent observed interval changed by +3 tallies; 3 of 15 intervals observed.",
   );
   assert.strictEqual(firstChart.getAttribute("aria-labelledby"), firstTitle.getAttribute("id"));
   const secondTitle = descendants(secondTicket.querySelector(".momentum-story"), "title")[0];
@@ -261,7 +304,7 @@ function testAccessibleTextFreeRenderingAndIdempotence() {
     document,
   );
   assert.strictEqual(firstTicket.querySelectorAll(".momentum-story").length, 1);
-  assert.match(descendants(firstTicket.querySelector(".momentum-story"), "title")[0].textContent, /to 105 votes/);
+  assert.match(descendants(firstTicket.querySelector(".momentum-story"), "title")[0].textContent, /from 95 to 105/);
 
   momentum.enhanceRenderedCards(
     grid,
@@ -319,7 +362,7 @@ function testInstallTracksCoreRerendersWithoutRequests() {
   assert.strictEqual(document.head.children[0].getAttribute("rel"), "stylesheet");
   assert.strictEqual(document.head.children[0].getAttribute("href"), "/features/momentum-story.css");
 
-  const series = [1, 2, null, null, null, null, null, null, null, null, null, null, null, null, null, 5];
+  const series = Array(13).fill(null).concat([1, 2, 5]);
   subscriptions[0](descriptor("d".repeat(64), [deal("1", 5, series)]));
   assert.ok(grid.children[0].querySelector(".momentum-story"));
 
@@ -345,7 +388,9 @@ function testStaticAssetsRemainCompactAndNoninteractive() {
   assert.ok(!/\d_\d/.test(source));
   assert.ok(!/<text\b/i.test(source));
   assert.ok(!/animation\s*:/i.test(css));
-  assert.match(css, /height:\s*1rem/);
+  assert.match(css, /height:\s*3rem/);
+  assert.match(css, /\.momentum-story-area\s*\{/);
+  assert.match(css, /\.momentum-story-guide\s*\{/);
   assert.match(css, /forced-colors:\s*active/);
 }
 
