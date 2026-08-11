@@ -201,13 +201,13 @@ function renderTallyDelta(d) {
   const label = hasDelta
     ? `${formatDelta(d.vote_delta)} tallies since last count`
     : "pending next count";
-  const compactLabel = hasDelta
-    ? `${formatDelta(d.vote_delta)} since last count`
-    : label;
+  const visibleLabel = hasDelta
+    ? `<span class="ticket-rate-value" aria-hidden="true">${formatDelta(d.vote_delta)}</span>
+    <span class="ticket-rate-caption" aria-hidden="true">since last count</span>`
+    : `<span class="ticket-rate-pending" aria-hidden="true">${label}</span>`;
 
   return `<span class="ticket-rate" aria-label="${label}">
-    <span class="ticket-rate-full" aria-hidden="true">${label}</span>
-    <span class="ticket-rate-compact" aria-hidden="true">${compactLabel}</span>
+    ${visibleLabel}
   </span>`;
 }
 

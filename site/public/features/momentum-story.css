@@ -1,14 +1,13 @@
 .momentum-story {
   display: block;
-  width: min(48%, 8.5rem);
-  height: 3rem;
-  margin: -0.25rem 0 -0.35rem auto;
+  width: 100%;
+  height: 3.25rem;
+  margin: 0;
   overflow: visible;
   color: var(--ketchup-text, #a72518);
 }
 
-.momentum-story-baseline,
-.momentum-story-guide {
+.momentum-story-baseline {
   fill: none;
   stroke: currentColor;
   vector-effect: non-scaling-stroke;
@@ -18,12 +17,6 @@
   opacity: 0.22;
   stroke-dasharray: 2 2;
   stroke-width: 0.8;
-}
-
-.momentum-story-guide {
-  opacity: 0.14;
-  stroke-dasharray: 1 2;
-  stroke-width: 0.75;
 }
 
 .momentum-story-fill-start {
@@ -43,9 +36,9 @@
 .momentum-story-line {
   fill: none;
   stroke: currentColor;
-  stroke-linecap: square;
-  stroke-linejoin: miter;
-  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.9;
 }
 
 .momentum-story-point {
@@ -54,19 +47,22 @@
   stroke-width: 0.75;
 }
 
+.momentum-story-point-start {
+  opacity: 0.5;
+}
+
+.momentum-story-point-end {
+  opacity: 1;
+}
+
 @media (forced-colors: active) {
   .momentum-story-area {
     fill: none;
   }
 
   .momentum-story-baseline,
-  .momentum-story-guide,
   .momentum-story-line {
     stroke: CanvasText;
-  }
-
-  .momentum-story-guide {
-    opacity: 0.45;
   }
 
   .momentum-story-point {

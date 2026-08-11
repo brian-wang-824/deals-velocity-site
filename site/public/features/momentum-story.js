@@ -131,21 +131,24 @@
     }
 
     var usableWidth = VIEWBOX_WIDTH - 2 * PADDING;
+    var firstIntervalIndex = derived.intervals[0].index;
+    var lastIntervalIndex = derived.intervals[derived.intervals.length - 1].index;
+    var intervalSpan = lastIntervalIndex - firstIntervalIndex;
     var intervals = [];
     var intervalByIndex = Object.create(null);
     var minimumChange = Infinity;
     var maximumChange = -Infinity;
     for (var index = 0; index < derived.intervals.length; index += 1) {
       var rawInterval = derived.intervals[index];
-      var xStart = PADDING + ((rawInterval.index - 1) / (BUCKET_COUNT - 1)) * usableWidth;
-      var xEnd = PADDING + (rawInterval.index / (BUCKET_COUNT - 1)) * usableWidth;
+      var x = intervalSpan === 0
+        ? VIEWBOX_WIDTH / 2
+        : PADDING + ((rawInterval.index - firstIntervalIndex) / intervalSpan) * usableWidth;
       var y = yForChange(rawInterval.change, scale);
-      if (!isFinite(xStart) || !isFinite(xEnd) || !isFinite(y)) return null;
+      if (!isFinite(x) || !isFinite(y)) return null;
       var interval = {
         index: rawInterval.index,
         change: rawInterval.change,
-        xStart: xStart,
-        xEnd: xEnd,
+        x: x,
         y: y,
       };
       intervals.push(interval);
@@ -204,29 +207,86 @@
       + " of 15 intervals observed.";
   }
 
-  function stepLineCommands(segment) {
-    var commands = [
-      "M " + formatCoordinate(segment[0].xStart) + " " + formatCoordinate(segment[0].y),
-      "H " + formatCoordinate(segment[0].xEnd),
-    ];
-    for (var index = 1; index < segment.length; index += 1) {
-      commands.push("V " + formatCoordinate(segment[index].y));
-      commands.push("H " + formatCoordinate(segment[index].xEnd));
+  function monotoneTangents(segment) {
+    if (segment.length < 2) return [0];
+
+    var slopes = [];
+    var tangents = [];
+    var index;
+    for (index = 0; index < segment.length - 1; index += 1) {
+      slopes.push((segment[index + 1].y - segment[index].y) / (segment[index + 1].x - segment[index].x));
     }
-    return commands.join(" ");
+
+    tangents[0] = slopes[0];
+    for (index = 1; index < segment.length - 1; index += 1) {
+      tangents[index] = slopes[index - 1] * slopes[index] <= 0
+        ? 0
+        : (slopes[index - 1] + slopes[index]) / 2;
+    }
+    tangents[segment.length - 1] = slopes[slopes.length - 1];
+
+    for (index = 0; index < slopes.length; index += 1) {
+      if (slopes[index] === 0) {
+        tangents[index] = 0;
+        tangents[index + 1] = 0;
+        continue;
+      }
+      var firstRatio = tangents[index] / slopes[index];
+      var secondRatio = tangents[index + 1] / slopes[index];
+      var ratioLength = firstRatio * firstRatio + secondRatio * secondRatio;
+      if (ratioLength > 9) {
+        var scale = 3 / Math.sqrt(ratioLength);
+        tangents[index] = scale * firstRatio * slopes[index];
+        tangents[index + 1] = scale * secondRatio * slopes[index];
+      }
+    }
+    return tangents;
   }
 
-  function stepAreaCommands(segment, baselineY) {
+  function smoothCurveCommands(segment) {
     var commands = [
-      "M " + formatCoordinate(segment[0].xStart) + " " + formatCoordinate(baselineY),
-      "L " + formatCoordinate(segment[0].xStart) + " " + formatCoordinate(segment[0].y),
-      "H " + formatCoordinate(segment[0].xEnd),
+      "M " + formatCoordinate(segment[0].x) + " " + formatCoordinate(segment[0].y),
     ];
-    for (var index = 1; index < segment.length; index += 1) {
-      commands.push("V " + formatCoordinate(segment[index].y));
-      commands.push("H " + formatCoordinate(segment[index].xEnd));
+    if (segment.length < 2) return commands;
+
+    var tangents = monotoneTangents(segment);
+    for (var index = 0; index < segment.length - 1; index += 1) {
+      var point = segment[index];
+      var nextPoint = segment[index + 1];
+      var width = nextPoint.x - point.x;
+      var minimumY = Math.min(point.y, nextPoint.y);
+      var maximumY = Math.max(point.y, nextPoint.y);
+      var firstControlY = Math.max(minimumY, Math.min(maximumY, point.y + tangents[index] * width / 3));
+      var secondControlY = Math.max(minimumY, Math.min(maximumY, nextPoint.y - tangents[index + 1] * width / 3));
+      commands.push(
+        "C "
+          + formatCoordinate(point.x + width / 3)
+          + " "
+          + formatCoordinate(firstControlY)
+          + " "
+          + formatCoordinate(nextPoint.x - width / 3)
+          + " "
+          + formatCoordinate(secondControlY)
+          + " "
+          + formatCoordinate(nextPoint.x)
+          + " "
+          + formatCoordinate(nextPoint.y),
+      );
     }
-    commands.push("L " + formatCoordinate(segment[segment.length - 1].xEnd) + " " + formatCoordinate(baselineY));
+    return commands;
+  }
+
+  function smoothLineCommands(segment) {
+    return smoothCurveCommands(segment).join(" ");
+  }
+
+  function smoothAreaCommands(segment, baselineY) {
+    var curve = smoothCurveCommands(segment);
+    var commands = [
+      "M " + formatCoordinate(segment[0].x) + " " + formatCoordinate(baselineY),
+      "L " + formatCoordinate(segment[0].x) + " " + formatCoordinate(segment[0].y),
+    ].concat(curve.slice(1));
+    commands.push("L " + formatCoordinate(segment[segment.length - 1].x) + " " + formatCoordinate(baselineY));
     commands.push("Z");
     return commands.join(" ");
   }
@@ -277,42 +337,35 @@
     baseline.setAttribute("vector-effect", "non-scaling-stroke");
     svg.appendChild(baseline);
 
-    for (var guideIndex = 0; guideIndex < model.intervals.length; guideIndex += 1) {
-      var guideInterval = model.intervals[guideIndex];
-      var guide = documentObject.createElementNS(SVG_NAMESPACE, "line");
-      guide.setAttribute("class", "momentum-story-guide");
-      guide.setAttribute("x1", formatCoordinate(guideInterval.xEnd));
-      guide.setAttribute("x2", formatCoordinate(guideInterval.xEnd));
-      guide.setAttribute("y1", formatCoordinate(guideInterval.y));
-      guide.setAttribute("y2", formatCoordinate(model.baselineY));
-      guide.setAttribute("vector-effect", "non-scaling-stroke");
-      svg.appendChild(guide);
-    }
-
     for (var segmentIndex = 0; segmentIndex < model.segments.length; segmentIndex += 1) {
       var segment = model.segments[segmentIndex];
       var area = documentObject.createElementNS(SVG_NAMESPACE, "path");
       area.setAttribute("class", "momentum-story-area");
-      area.setAttribute("d", stepAreaCommands(segment, model.baselineY));
+      area.setAttribute("d", smoothAreaCommands(segment, model.baselineY));
       area.setAttribute("fill", "url(#" + gradientId + ")");
       svg.appendChild(area);
 
       var path = documentObject.createElementNS(SVG_NAMESPACE, "path");
       path.setAttribute("class", "momentum-story-line");
-      path.setAttribute("d", stepLineCommands(segment));
+      path.setAttribute("d", smoothLineCommands(segment));
       path.setAttribute("vector-effect", "non-scaling-stroke");
       svg.appendChild(path);
-    }
 
-    for (var index = 0; index < model.intervals.length; index += 1) {
-      var sample = model.intervals[index];
-      var circle = documentObject.createElementNS(SVG_NAMESPACE, "circle");
-      circle.setAttribute("class", "momentum-story-point");
-      circle.setAttribute("cx", formatCoordinate(sample.xEnd));
-      circle.setAttribute("cy", formatCoordinate(sample.y));
-      circle.setAttribute("r", "1.8");
-      circle.setAttribute("vector-effect", "non-scaling-stroke");
-      svg.appendChild(circle);
+      var firstSample = segment[0];
+      var lastSample = segment[segment.length - 1];
+      var endpoints = firstSample === lastSample ? [firstSample] : [firstSample, lastSample];
+      for (var endpointIndex = 0; endpointIndex < endpoints.length; endpointIndex += 1) {
+        var sample = endpoints[endpointIndex];
+        var circle = documentObject.createElementNS(SVG_NAMESPACE, "circle");
+        var pointClass = endpointIndex === 0 ? "momentum-story-point momentum-story-point-start" : "momentum-story-point momentum-story-point-end";
+        if (endpoints.length === 1) pointClass += " momentum-story-point-end";
+        circle.setAttribute("class", pointClass);
+        circle.setAttribute("cx", formatCoordinate(sample.x));
+        circle.setAttribute("cy", formatCoordinate(sample.y));
+        circle.setAttribute("r", endpointIndex === 0 && endpoints.length > 1 ? "1.45" : "2.1");
+        circle.setAttribute("vector-effect", "non-scaling-stroke");
+        svg.appendChild(circle);
+      }
     }
 
     return svg;
@@ -358,9 +411,9 @@
 
       removeChart(ticket);
       var rateRow = ticket.querySelector(".ticket-rate-row");
-      if (!rateRow || !rateRow.parentNode) continue;
+      if (!rateRow) continue;
       var chart = createChart(documentObject, model, snapshot.version);
-      rateRow.parentNode.insertBefore(chart, rateRow.nextSibling);
+      rateRow.appendChild(chart);
     }
   }
 

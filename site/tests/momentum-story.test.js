@@ -123,6 +123,34 @@ function descendants(element, tagName) {
 }
 
 
+function assertCurveDoesNotOvershoot(pathData) {
+  const number = "(-?\\d+(?:\\.\\d+)?)";
+  const start = pathData.match(new RegExp("^M " + number + " " + number));
+  assert.ok(start, "the curve starts with a finite move command");
+  let previousY = Number(start[2]);
+  const cubic = new RegExp(
+    "C " + number + " " + number
+      + " " + number + " " + number
+      + " " + number + " " + number,
+    "g",
+  );
+  let match;
+  let count = 0;
+  while ((match = cubic.exec(pathData)) !== null) {
+    const firstControlY = Number(match[2]);
+    const secondControlY = Number(match[4]);
+    const endY = Number(match[6]);
+    const minimum = Math.min(previousY, endY) - 0.01;
+    const maximum = Math.max(previousY, endY) + 0.01;
+    assert.ok(firstControlY >= minimum && firstControlY <= maximum);
+    assert.ok(secondControlY >= minimum && secondControlY <= maximum);
+    previousY = endY;
+    count += 1;
+  }
+  assert.ok(count > 0, "the trend uses at least one cubic segment");
+}
+
+
 function ticket(threadId) {
   const article = new FakeElement("article");
   article.setAttribute("class", "ticket");
@@ -133,6 +161,9 @@ function ticket(threadId) {
   meta.setAttribute("class", "ticket-meta-row");
   const rate = new FakeElement("div");
   rate.setAttribute("class", "ticket-rate-row");
+  const rateLabel = new FakeElement("span");
+  rateLabel.setAttribute("class", "ticket-rate");
+  rate.appendChild(rateLabel);
   foot.appendChild(meta);
   foot.appendChild(rate);
   article.appendChild(foot);
@@ -183,12 +214,17 @@ function testLocalValidationAndGeometry() {
   assert.deepStrictEqual(rising.segments.map((segment) => segment.map((interval) => interval.index)), [[1, 2, 3]]);
   assert.ok(rising.intervals[0].y > rising.intervals[1].y);
   assert.ok(rising.intervals[1].y > rising.intervals[2].y, "accelerating gains rise visually");
-  rising.intervals.forEach((interval) => {
-    assert.ok(Number.isFinite(interval.xStart));
-    assert.ok(Number.isFinite(interval.xEnd));
+  rising.intervals.forEach((interval, index) => {
+    assert.ok(Number.isFinite(interval.x));
     assert.ok(Number.isFinite(interval.y));
-    assert.ok(interval.xStart < interval.xEnd);
+    if (index > 0) assert.ok(rising.intervals[index - 1].x < interval.x);
   });
+  assert.ok(rising.intervals[0].x < 10, "the first usable interval reaches the left plot edge");
+  assert.ok(rising.intervals[2].x > 150, "the latest interval reaches the right plot edge");
+
+  const recentRising = momentum.buildChartModel(Array(12).fill(null).concat([10, 11, 13, 16]));
+  assert.ok(recentRising.intervals[0].x < 10, "leading null buckets do not compress a short trend");
+  assert.ok(recentRising.intervals[2].x > 150, "short recent trends use the available width");
 
   const flat = momentum.buildChartModel(flatSeries, sharedScale);
   flat.intervals.forEach((interval) => assert.strictEqual(interval.y, flat.intervals[0].y));
@@ -248,8 +284,7 @@ function testLocalValidationAndGeometry() {
     Number.MIN_SAFE_INTEGER,
   ]);
   extreme.intervals.forEach((interval) => {
-    assert.ok(Number.isFinite(interval.xStart));
-    assert.ok(Number.isFinite(interval.xEnd));
+    assert.ok(Number.isFinite(interval.x));
     assert.ok(Number.isFinite(interval.y));
   });
   assert.strictEqual(momentum.buildChartModel(Array(15).fill(null).concat(5)), null);
@@ -286,20 +321,21 @@ function testAccessibleTextFreeRenderingAndIdempotence() {
     assert.strictEqual(chart.getAttribute("focusable"), "false");
     assert.strictEqual(chart.getAttribute("tabindex"), null);
     assert.strictEqual(descendants(chart, "text").length, 0, "the SVG must not add visible text");
-    const expectedIntervalCount = Number(descendants(chart, "title")[0].textContent.match(/; (\d+) of 15 intervals/)[1]);
-    assert.strictEqual(descendants(chart, "circle").length, expectedIntervalCount, "every derived interval remains visible");
+    assert.strictEqual(descendants(chart, "circle").length, 2, "only the segment endpoints punctuate the curve");
+    assert.strictEqual(descendants(chart, "line").length, 1, "the baseline is the only guide line");
     descendants(chart, "path").forEach((pathElement) => {
       assert.doesNotMatch(pathElement.getAttribute("d"), /NaN|Infinity/);
     });
     const classes = descendants(chart, "path").map((pathElement) => pathElement.getAttribute("class"));
-    assert.ok(classes.includes("momentum-story-area"), "the chart includes the subtle stepped area");
-    assert.ok(classes.includes("momentum-story-line"), "the chart includes the stepped outline");
+    assert.ok(classes.includes("momentum-story-area"), "the chart includes a subtle curved area");
+    assert.ok(classes.includes("momentum-story-line"), "the chart includes a smooth outline");
     const line = descendants(chart, "path").find((pathElement) => pathElement.getAttribute("class") === "momentum-story-line");
-    assert.match(line.getAttribute("d"), /\bH\b/);
-    assert.match(line.getAttribute("d"), /\bV\b/);
-    assert.doesNotMatch(line.getAttribute("d"), /\bL\b/, "the cadence outline uses steps rather than diagonals");
-    const foot = item.querySelector(".ticket-rate-row").parentNode;
-    assert.strictEqual(foot.children[2], chart, "the chart sits immediately below the tally-delta row");
+    assert.match(line.getAttribute("d"), /\bC\b/);
+    assert.doesNotMatch(line.getAttribute("d"), /\b[HV]\b/, "the cadence outline no longer uses stair steps");
+    assertCurveDoesNotOvershoot(line.getAttribute("d"));
+    const rateRow = item.querySelector(".ticket-rate-row");
+    assert.strictEqual(chart.parentNode, rateRow, "the chart and tally delta share one footer module");
+    assert.strictEqual(rateRow.children[1], chart, "the chart follows the tally delta within that module");
   }
 
   const firstChart = firstTicket.querySelector(".momentum-story");
@@ -404,9 +440,10 @@ function testStaticAssetsRemainCompactAndNoninteractive() {
   assert.ok(!/\d_\d/.test(source));
   assert.ok(!/<text\b/i.test(source));
   assert.ok(!/animation\s*:/i.test(css));
-  assert.match(css, /height:\s*3rem/);
+  assert.match(css, /height:\s*3\.25rem/);
   assert.match(css, /\.momentum-story-area\s*\{/);
-  assert.match(css, /\.momentum-story-guide\s*\{/);
+  assert.match(css, /stroke-linecap:\s*round/);
+  assert.doesNotMatch(css, /\.momentum-story-guide\s*\{/);
   assert.match(css, /forced-colors:\s*active/);
 }
 

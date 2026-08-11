@@ -187,10 +187,12 @@ assert.strictEqual(
   '<span class="badge-heat badge-warming">WARMING</span>',
 );
 
-assert.ok(renderTallyDelta({ vote_delta: 2 }).includes("+2 tallies since last count"));
-assert.ok(renderTallyDelta({ vote_delta: 2 }).includes("+2 since last count"));
-assert.ok(renderTallyDelta({ vote_delta: 2 }).includes('aria-label="+2 tallies since last count"'));
+const tallyDelta = renderTallyDelta({ vote_delta: 2 });
+assert.ok(tallyDelta.includes('aria-label="+2 tallies since last count"'));
+assert.ok(tallyDelta.includes('<span class="ticket-rate-value" aria-hidden="true">+2</span>'));
+assert.ok(tallyDelta.includes('<span class="ticket-rate-caption" aria-hidden="true">since last count</span>'));
 assert.ok(renderTallyDelta({ vote_delta: 2, recent_velocity: 12.06 }).includes("/hr") === false);
+assert.ok(renderTallyDelta({ vote_delta: null }).includes('class="ticket-rate-pending"'));
 assert.ok(renderTallyDelta({ vote_delta: null }).includes("pending next count"));
 
 const browserSource = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");

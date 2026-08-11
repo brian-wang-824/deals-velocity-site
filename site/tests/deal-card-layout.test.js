@@ -56,6 +56,8 @@ assert.strictEqual((card.match(/class="tally"/g) || []).length, 1, "the tally is
 assert.strictEqual((card.match(/<line /g) || []).length, 5, "the five-stroke tally icon is unchanged");
 assert.ok(card.includes('<span class="badge-heat badge-hot">HOT</span>'), "the existing heat stamp markup is preserved");
 assert.strictEqual((card.match(/>HOT</g) || []).length, 1, "heat is not repeated beside the vote count");
+assert.ok(card.includes('class="ticket-rate-value"'), "the latest change is the footer's primary annotation");
+assert.ok(card.includes('class="ticket-rate-caption"'), "the count context stays attached to the latest change");
 
 const conditionedCard = renderDealCard({
   ...deal,
@@ -97,13 +99,18 @@ assert.match(
 );
 assert.match(
   css,
-  /\.ticket-foot\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*margin-top:\s*auto;/s,
-  "delta and Momentum share a wrapping, bottom-aligned footer",
+  /\.ticket-foot\s*\{[^}]*margin-top:\s*auto;[^}]*border-top:/s,
+  "the cohesive footer stays bottom aligned below the divider",
 );
 assert.match(
   css,
-  /\.ticket-foot\s*>\s*\.momentum-story\s*\{[^}]*flex:/s,
-  "the existing Momentum chart has a bounded footer slot",
+  /\.ticket-rate-row\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(5\.5rem,\s*max-content\)\s+minmax\(0,\s*1fr\);/s,
+  "the delta and Momentum chart form one intentional two-column module",
+);
+assert.match(
+  css,
+  /\.ticket-rate-row\s*>\s*\.momentum-story\s*\{[^}]*width:\s*100%;/s,
+  "the Momentum chart uses the footer space beside the delta",
 );
 assert.match(
   css,
