@@ -48,6 +48,10 @@ The first Momentum comparison reproduced the live defect: cumulative vote totals
 
 The corrected renderer derives only adjacent gains from the existing cumulative buckets and uses a shared, capped scale across the accepted snapshot.
 
+A post-deploy production check found that a two-tally minimum scale could clip common three-tally gains, making real `-1, 3, 3` and `1, 3, 1` histories look identical.
+
+The shared positive scale now has a five-tally floor, preserving visible resolution across common one-to-five tally movements while the percentile cap still limits true outliers.
+
 The final comparison shows two deals whose visible latest count is `+1`: one cadence declines while the other remains flat, so the chart adds a distinct history without contradicting the current-count label.
 
 The rising example is also visibly distinct at rendered card size, while missing observations split the line and fill instead of being bridged.

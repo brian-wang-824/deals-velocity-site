@@ -203,6 +203,22 @@ function testLocalValidationAndGeometry() {
   assert.ok(slowing.intervals[0].y < slowing.intervals[1].y);
   assert.ok(slowing.intervals[1].y < slowing.intervals[2].y, "slowing gains fall visually");
 
+  const liveDifferentSeries = [
+    paddedSeries([30, 29, 32, 35]),
+    paddedSeries([20, 21, 24, 25]),
+  ];
+  const liveScale = momentum.buildSharedScale(liveDifferentSeries);
+  assert.strictEqual(liveScale.positive, 5, "common one-to-five tally gains retain vertical resolution");
+  const liveDeclineThenFlat = momentum.buildChartModel(liveDifferentSeries[0], liveScale);
+  const liveRiseThenFall = momentum.buildChartModel(liveDifferentSeries[1], liveScale);
+  assert.ok(liveDeclineThenFlat.intervals[0].y > liveDeclineThenFlat.baselineY);
+  assert.ok(liveDeclineThenFlat.intervals[1].y > 4, "a +3 gain is not clipped to the chart ceiling");
+  assert.notDeepStrictEqual(
+    liveDeclineThenFlat.intervals.map((interval) => interval.y),
+    liveRiseThenFall.intervals.map((interval) => interval.y),
+    "production-like -1,3,3 and 1,3,1 histories remain visually distinct",
+  );
+
   const gapped = momentum.buildChartModel(paddedSeries([10, 11, null, 20, 22]));
   assert.deepStrictEqual(gapped.segments.map((segment) => segment.map((interval) => interval.index)), [[1], [4]]);
   assert.deepStrictEqual(gapped.intervals.map((interval) => interval.change), [1, 2]);
