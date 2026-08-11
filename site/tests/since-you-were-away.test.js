@@ -25,12 +25,13 @@ const VERSION_C = "c".repeat(64);
 const VERSION_D = "d".repeat(64);
 const VERSION_E = "e".repeat(64);
 
-function deal(threadId, votes, heat, title) {
+function deal(threadId, votes, heat, title, url) {
   return {
     thread_id: threadId,
     votes,
     velocity_label: heat,
     title: title || `Deal ${threadId}`,
+    url: url || `https://slickdeals.net/f/${encodeURIComponent(threadId)}`,
   };
 }
 
@@ -63,11 +64,11 @@ function testPureComparisonContract() {
   assert.deepStrictEqual(result.heatedIds, ["heated"]);
   assert.deepStrictEqual(result.cooledIds, ["cooled"]);
   assert.deepStrictEqual(
-    result.movers.map((mover) => [mover.threadId, mover.gain, mover.title]),
+    result.movers.map((mover) => [mover.threadId, mover.gain, mover.title, mover.url]),
     [
-      ["unknown", "50", "Unknown baseline heat"],
-      ["heated", "7", "Heated deal"],
-      ["same", "7", "Same heat"],
+      ["unknown", "50", "Unknown baseline heat", "https://slickdeals.net/f/unknown"],
+      ["heated", "7", "Heated deal", "https://slickdeals.net/f/heated"],
+      ["same", "7", "Same heat", "https://slickdeals.net/f/same"],
     ],
     "mover ties use current snapshot order and the list is capped at three",
   );
@@ -337,6 +338,7 @@ class FakeElement {
     this.hidden = false;
     this.id = "";
     this.type = "";
+    this.target = "";
     this.rel = "";
     this.href = "";
     this._textContent = "";
@@ -583,6 +585,13 @@ async function testControllerVisibilityViewsAndDismissal() {
   assert.match(findByClass(section, "since-away-summary").textContent, /Compared with the last count you saw/);
   assert.match(section.textContent, /Left the frontpage 1/);
   assert.match(section.textContent, /<b>Not markup<\/b>/, "mover titles are assigned as text content");
+  const moverLink = findByClass(section, "since-away-mover-title");
+  assert.strictEqual(moverLink.tagName, "A", "the mover title is a link");
+  assert.strictEqual(moverLink.href, "https://slickdeals.net/f/common");
+  assert.strictEqual(moverLink.target, "_blank");
+  assert.strictEqual(moverLink.rel, "noopener");
+  assert.strictEqual(moverLink.textContent, "<b>Not markup</b>");
+  assert.strictEqual(moverLink.children.length, 0, "the mover title remains text rather than parsed markup");
   assert.strictEqual(documentObject.activeElement, originalFocus, "rendering never moves focus");
   assert.strictEqual(errors.length, 0);
 
@@ -1181,6 +1190,8 @@ async function testInstallAssetsAndNoRequestSurface() {
   assert.match(source, /left the frontpage/);
   assert.doesNotMatch(source, /expired/i);
   assert.match(css, /@media \(max-width: 39\.99rem\)/);
+  assert.match(css, /a\.since-away-mover-title:hover/);
+  assert.match(css, /a\.since-away-mover-title:focus-visible/);
   assert.match(css, /\.tv-display \.since-away/);
   assert.match(css, /prefers-reduced-motion/);
   controller.disable();

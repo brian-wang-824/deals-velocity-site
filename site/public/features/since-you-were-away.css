@@ -160,8 +160,22 @@ button.since-away-count:hover,
 .since-away-mover-title {
   min-width: 0;
   overflow: hidden;
+  color: inherit;
+  text-decoration: none;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+a.since-away-mover-title:hover {
+  color: var(--mustard, #f2a73b);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+a.since-away-mover-title:focus-visible {
+  border-radius: 1px;
+  outline: 3px solid var(--focus, #77d9b4);
+  outline-offset: 3px;
 }
 
 .since-away-mover-gain {

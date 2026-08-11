@@ -270,7 +270,10 @@
         var title = typeof sourceDeal.title === "string" && sourceDeal.title.length > 0
           ? sourceDeal.title
           : "Untitled deal";
-        movers.push({ threadId: threadId, exactGain: exactGain, title: title, index: index });
+        var url = typeof sourceDeal.url === "string" && sourceDeal.url.length > 0
+          ? sourceDeal.url
+          : null;
+        movers.push({ threadId: threadId, exactGain: exactGain, title: title, url: url, index: index });
       }
     });
 
@@ -290,7 +293,9 @@
       leftCount: leftCount,
       moverCount: movers.length,
       movers: movers.slice(0, 3).map(function publicMover(mover) {
-        return { threadId: mover.threadId, gain: mover.exactGain.toString(), title: mover.title };
+        var result = { threadId: mover.threadId, gain: mover.exactGain.toString(), title: mover.title };
+        if (mover.url) result.url = mover.url;
+        return result;
       }),
     };
     result.meaningful = result.newIds.length > 0 || result.heatedIds.length > 0 ||
@@ -569,7 +574,18 @@
         var moverList = createElement(documentObject, "ol", "since-away-movers-list");
         briefing.movers.forEach(function renderMover(mover) {
           var item = createElement(documentObject, "li", "since-away-mover");
-          item.appendChild(createElement(documentObject, "span", "since-away-mover-title", mover.title));
+          var title = createElement(
+            documentObject,
+            mover.url ? "a" : "span",
+            "since-away-mover-title",
+            mover.title,
+          );
+          if (mover.url) {
+            title.href = mover.url;
+            title.target = "_blank";
+            title.rel = "noopener";
+          }
+          item.appendChild(title);
           item.appendChild(createElement(documentObject, "strong", "since-away-mover-gain", "+" + mover.gain + " votes"));
           moverList.appendChild(item);
         });
