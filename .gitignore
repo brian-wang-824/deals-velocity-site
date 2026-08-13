@@ -5,6 +5,9 @@ venv/
 .env
 .pytest_cache/
 
+# Local Supabase CLI link and version metadata
+/supabase/.temp/
+
 # Codex/upload scratch artifacts
 .codex-remote-attachments/
 

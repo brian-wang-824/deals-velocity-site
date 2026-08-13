@@ -49,6 +49,7 @@ const HAS_DOCUMENT = typeof document !== "undefined";
 
 let allDeals = [];
 let scrapedAtIso = null;
+let dealsViewState = "loading";
 let currentPage = 1;
 let countdownTimer = null;
 let publishedDealsLoader = null;
@@ -310,6 +311,8 @@ function applyFiltersAndSort() {
 }
 
 function renderDeals() {
+  if (dealsViewState !== "ready") return;
+
   const filtered = applyFiltersAndSort();
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   currentPage = Math.min(currentPage, totalPages);
@@ -996,6 +999,7 @@ function getPublishedDealsLoader() {
         // Validate the complete snapshot before swapping either piece of UI state.
         allDeals = snapshot.deals;
         scrapedAtIso = snapshot.scrapedAt;
+        dealsViewState = "ready";
         renderDeals();
         renderCountdown();
         publishFeatureSnapshot(snapshot, publication);
@@ -1006,6 +1010,7 @@ function getPublishedDealsLoader() {
 }
 
 function renderLoadingState(focusLoading) {
+  dealsViewState = "loading";
   els.resultsMeta.textContent = "";
   els.dealsList.setAttribute("aria-busy", "true");
   els.dealsList.innerHTML = '<p class="ticket-state" role="status">Counting the latest tickets...</p>';
@@ -1021,6 +1026,7 @@ async function loadDeals(options) {
     return await getPublishedDealsLoader().load();
   } catch (err) {
     if (!silent) {
+      dealsViewState = "error";
       els.resultsMeta.textContent = "Counter unavailable";
       els.dealsList.setAttribute("aria-busy", "false");
       els.dealsList.innerHTML = `<div class="ticket-state ticket-state-error" role="alert">

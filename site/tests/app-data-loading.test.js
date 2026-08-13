@@ -650,6 +650,81 @@ async function testBrowserRefreshPreservesControlsAndPage() {
   );
 }
 
+async function testBrowserControlsPreserveInitialLoadStateUntilSnapshot() {
+  const scrapedAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const postedAt = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+  const publicationResponse = deferred();
+  const browserResponses = [
+    publicationResponse.promise,
+    jsonResponse(publication(VERSION_ONE, snapshotPath(VERSION_ONE), scrapedAt, 1)),
+    jsonResponse({
+      scraped_at: scrapedAt,
+      deals: [browserDeal(1, postedAt, "warming", 1)],
+      count: 1,
+    }),
+  ];
+  const { elements, requests } = createBrowserApp(browserResponses);
+
+  const currentResultsView = () => ({
+    meta: elements["results-meta"].textContent,
+    html: elements["deals-list"].innerHTML,
+    busy: elements["deals-list"].attributes["aria-busy"],
+    retryButton: elements["deals-list"].retryButton,
+  });
+  const assertViewPreserved = (expectedView, controlName, loadState) => {
+    assert.deepStrictEqual(
+      currentResultsView(),
+      expectedView,
+      `${controlName} must preserve the ${loadState} view`,
+    );
+  };
+  const loadingView = currentResultsView();
+
+  elements.search.value = "laptop";
+  elements.search.emit("input");
+  assertViewPreserved(loadingView, "Search", "pending-load");
+  elements.sort.value = "votes";
+  elements.sort.emit("change");
+  assertViewPreserved(loadingView, "Sort", "pending-load");
+  elements["posted-window"].value = "24h";
+  elements["posted-window"].emit("change");
+  assertViewPreserved(loadingView, "Posted window", "pending-load");
+  assert.strictEqual(requests.calls.length, 1, "controls must not start another initial request");
+
+  publicationResponse.resolve(jsonResponse({ error: "temporary outage" }, 503));
+  await flush();
+
+  const errorView = currentResultsView();
+  const retryButton = errorView.retryButton;
+  assert.strictEqual(elements["results-meta"].textContent, "Counter unavailable");
+  assert.strictEqual(elements["deals-list"].attributes["aria-busy"], "false");
+  assert.ok(retryButton, "a failed initial load must expose Retry");
+
+  elements.search.value = "Alpha";
+  elements.search.emit("input");
+  assertViewPreserved(errorView, "Search", "failed-load");
+  elements.sort.value = "discount";
+  elements.sort.emit("change");
+  assertViewPreserved(errorView, "Sort", "failed-load");
+  elements["posted-window"].value = "12h";
+  elements["posted-window"].emit("change");
+  assertViewPreserved(errorView, "Posted window", "failed-load");
+  assert.strictEqual(requests.calls.length, 1, "controls must leave Retry as the recovery path");
+
+  await retryButton.emit("click");
+  assert.strictEqual(elements["results-meta"].textContent, "Showing 1-1 of 1 tickets");
+  assert.ok(elements["deals-list"].innerHTML.includes("Alpha deal 1"));
+  assert.strictEqual(elements["deals-list"].retryButton, null);
+
+  elements.search.value = "missing";
+  elements.search.emit("input");
+  assert.strictEqual(
+    elements["results-meta"].textContent,
+    "No tickets match that search yet",
+    "controls must render normally after a valid snapshot arrives",
+  );
+}
+
 async function testBrowserTimeoutAndRetryPendingState() {
   const requestTimers = manualTimers();
   const retryResponse = deferred();
@@ -853,6 +928,7 @@ async function main() {
   await testSnapshotTimeoutPreservesLastSnapshot();
   await testMalformedRefreshPreservesLastSnapshot();
   await testBrowserRefreshPreservesControlsAndPage();
+  await testBrowserControlsPreserveInitialLoadStateUntilSnapshot();
   await testBrowserTimeoutAndRetryPendingState();
   await testBrowserSnapshotTimeoutShowsSafeError();
   await testBrowserMalformedSnapshotShowsSafeError();

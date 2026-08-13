@@ -2,6 +2,12 @@
   "use strict";
 
   var STORAGE_KEY = "deal-radar-v1";
+  var MUTATION_LOCK_NAME = "deal-radar-v1-mutation";
+  var FALLBACK_LOCK_PREFIX = "deal-radar-v1-lock:";
+  var FALLBACK_LOCK_WAIT_MS = 10;
+  var FALLBACK_LOCK_MAX_WAITS = 100;
+  var STORAGE_UNAVAILABLE_MESSAGE = "Keep Tabs storage is unavailable. Your saved rules were not changed. Try again.";
+  var STORAGE_BUSY_MESSAGE = "Keep Tabs is busy in another tab. Your saved rules were not changed. Try again.";
   var OWNER_ID = "deal-radar";
   var MAX_ENVELOPE_BYTES = 8 * 1024;
   var HEATS = ["warming", "hot", "surging", "blazing", "on fire", "inferno"];
@@ -244,16 +250,29 @@
     return rule.notifyAt.indexOf(String(deal && deal.velocity_label || "")) !== -1 && matchesContent(rule, deal);
   }
 
-  function readLocalEnvelope(storage) {
-    var empty = { schemaVersion: 1, activeRuleId: null, rules: [] };
-    var raw = null;
-    try { raw = storage.getItem(STORAGE_KEY); } catch (_error) { return { envelope: empty, invalid: true }; }
-    if (raw === null) return { envelope: empty, invalid: false };
-    try {
-      return { envelope: validateLocalEnvelope(JSON.parse(raw)), invalid: false };
-    } catch (_error) {
-      return { envelope: empty, invalid: true };
+  function emptyLocalEnvelope() {
+    return { schemaVersion: 1, activeRuleId: null, rules: [] };
+  }
+
+  function readLocalEnvelopeState(storage) {
+    var empty = emptyLocalEnvelope();
+    if (!storage || typeof storage.getItem !== "function") {
+      return { envelope: empty, invalid: true, unavailable: true };
     }
+    var raw = null;
+    try { raw = storage.getItem(STORAGE_KEY); }
+    catch (_error) { return { envelope: empty, invalid: true, unavailable: true }; }
+    if (raw === null) return { envelope: empty, invalid: false, unavailable: false };
+    try {
+      return { envelope: validateLocalEnvelope(JSON.parse(raw)), invalid: false, unavailable: false };
+    } catch (_error) {
+      return { envelope: empty, invalid: true, unavailable: false };
+    }
+  }
+
+  function readLocalEnvelope(storage) {
+    var state = readLocalEnvelopeState(storage);
+    return { envelope: state.envelope, invalid: state.invalid };
   }
 
   function writeLocalEnvelope(storage, envelope) {
@@ -300,6 +319,30 @@
     var hex = Array.prototype.map.call(bytes, function (byte) { return (byte + 256).toString(16).slice(1); });
     return hex.slice(0, 4).join("") + "-" + hex.slice(4, 6).join("") + "-" +
       hex.slice(6, 8).join("") + "-" + hex.slice(8, 10).join("") + "-" + hex.slice(10).join("");
+  }
+
+  function storageUnavailableError() {
+    var error = new Error(STORAGE_UNAVAILABLE_MESSAGE);
+    error.code = "storage_unavailable";
+    return error;
+  }
+
+  function storageBusyError() {
+    var error = new Error(STORAGE_BUSY_MESSAGE);
+    error.code = "storage_busy";
+    return error;
+  }
+
+  function getWindowLocalStorage(windowObject) {
+    try {
+      var storage = windowObject.localStorage;
+      if (!storage || typeof storage.getItem !== "function" || typeof storage.setItem !== "function") {
+        throw storageUnavailableError();
+      }
+      return storage;
+    } catch (_error) {
+      throw storageUnavailableError();
+    }
   }
 
   function initializeRadar(windowObject) {
@@ -478,9 +521,12 @@
     dialog.appendChild(shell);
     documentObject.body.appendChild(dialog);
 
-    var loaded = readLocalEnvelope(windowObject.localStorage);
+    var initialStorage = null;
+    try { initialStorage = getWindowLocalStorage(windowObject); } catch (_error) {}
+    var loaded = readLocalEnvelopeState(initialStorage);
     var envelope = loaded.envelope;
     var invalidStoredState = loaded.invalid;
+    var mutationErrorMessage = loaded.unavailable ? STORAGE_UNAVAILABLE_MESSAGE : "";
     var snapshot = app.getCurrentSnapshot();
     var viewOwner = null;
     var editingId = null;
@@ -494,6 +540,10 @@
     var ruleControls = Object.create(null);
     var focusControls = Object.create(null);
     var pendingFocusKeys = null;
+    var mutationTail = Promise.resolve();
+    var fallbackLockId = generateUuid(windowObject);
+    var fallbackLockKey = FALLBACK_LOCK_PREFIX + fallbackLockId;
+    var fallbackLockSequence = 0;
     focusControls["dialog:close"] = closeButton;
     focusControls["toolbar:new"] = newButton;
     focusControls["toolbar:clear"] = clearButton;
@@ -546,8 +596,12 @@
       }
     }
 
+    function ruleByIdInEnvelope(localEnvelope, id) {
+      return localEnvelope.rules.filter(function (rule) { return rule.id === id; })[0] || null;
+    }
+
     function ruleById(id) {
-      return envelope.rules.filter(function (rule) { return rule.id === id; })[0] || null;
+      return ruleByIdInEnvelope(envelope, id);
     }
 
     function currentMatches(rule) {
@@ -555,14 +609,208 @@
       return deals.filter(function (deal) { return matchesView(rule, deal); });
     }
 
-    function persist(nextEnvelope) {
-      envelope = writeLocalEnvelope(windowObject.localStorage, nextEnvelope);
-      invalidStoredState = false;
+    function storageOperation(callback) {
+      try { return callback(); }
+      catch (_error) { throw storageUnavailableError(); }
+    }
+
+    function fallbackDelay() {
+      return new Promise(function (resolve) {
+        if (typeof windowObject.setTimeout === "function") {
+          windowObject.setTimeout(resolve, FALLBACK_LOCK_WAIT_MS);
+        } else {
+          Promise.resolve().then(resolve);
+        }
+      });
+    }
+
+    function mutationCheckpoint() {
+      return new Promise(function (resolve) {
+        if (typeof windowObject.queueMicrotask === "function") windowObject.queueMicrotask(resolve);
+        else Promise.resolve().then(resolve);
+      });
+    }
+
+    function parseFallbackLock(raw) {
+      try {
+        var value = JSON.parse(raw);
+        if (!isPlainObject(value) || typeof value.id !== "string" || typeof value.token !== "string" ||
+            typeof value.choosing !== "boolean" || !Number.isInteger(value.ticket) || value.ticket < 0 ||
+            typeof value.holding !== "boolean") return null;
+        return value;
+      } catch (_error) {
+        return null;
+      }
+    }
+
+    function readFallbackLocks(storage) {
+      if (typeof storage.key !== "function" || typeof storage.removeItem !== "function") {
+        throw storageUnavailableError();
+      }
+      var length = storageOperation(function () { return storage.length; });
+      if (!Number.isInteger(length) || length < 0) throw storageUnavailableError();
+      var keys = [];
+      for (var index = 0; index < length; index += 1) {
+        var key = storageOperation(function () { return storage.key(index); });
+        if (typeof key === "string" && key.indexOf(FALLBACK_LOCK_PREFIX) === 0) keys.push(key);
+      }
+      var locks = [];
+      keys.forEach(function (key) {
+        var raw = storageOperation(function () { return storage.getItem(key); });
+        var lock = raw === null ? null : parseFallbackLock(raw);
+        if (!lock) {
+          storageOperation(function () { storage.removeItem(key); });
+          return;
+        }
+        locks.push(lock);
+      });
+      return locks;
+    }
+
+    function writeFallbackLock(storage, record) {
+      storageOperation(function () { storage.setItem(fallbackLockKey, JSON.stringify(record)); });
+    }
+
+    function removeFallbackLock(storage, token) {
+      try {
+        var current = parseFallbackLock(storage.getItem(fallbackLockKey));
+        if (current && current.token === token) storage.removeItem(fallbackLockKey);
+      } catch (_error) {}
+    }
+
+    function fallbackLockIsOwned(storage, token) {
+      var current = storageOperation(function () {
+        return parseFallbackLock(storage.getItem(fallbackLockKey));
+      });
+      return Boolean(current && current.token === token && current.holding);
+    }
+
+    function removeOwnFallbackLock() {
+      try {
+        var storage = getWindowLocalStorage(windowObject);
+        var current = parseFallbackLock(storage.getItem(fallbackLockKey));
+        if (current && current.id === fallbackLockId) removeFallbackLock(storage, current.token);
+      } catch (_error) {}
+    }
+
+    async function withFallbackOriginLock(callback) {
+      var storage = getWindowLocalStorage(windowObject);
+      if (typeof storage.key !== "function" || typeof storage.removeItem !== "function") {
+        throw storageUnavailableError();
+      }
+      while (true) {
+        var token = fallbackLockId + "-" + String(++fallbackLockSequence);
+        var record = {
+          id: fallbackLockId,
+          token: token,
+          choosing: true,
+          ticket: 0,
+          holding: false,
+        };
+        writeFallbackLock(storage, record);
+        var restart = false;
+        var waitCount = 0;
+        try {
+          var locks = readFallbackLocks(storage);
+          record.ticket = locks.reduce(function (maximum, lock) {
+            return Math.max(maximum, lock.ticket);
+          }, 0) + 1;
+          record.choosing = false;
+          writeFallbackLock(storage, record);
+          while (true) {
+            locks = readFallbackLocks(storage);
+            var ownsTicket = locks.some(function (lock) { return lock.token === token; });
+            if (!ownsTicket) {
+              restart = true;
+              break;
+            }
+            var blocked = locks.some(function (lock) {
+              if (lock.token === token) return false;
+              if (lock.choosing) return true;
+              return lock.ticket > 0 && (lock.ticket < record.ticket ||
+                lock.ticket === record.ticket && lock.id < record.id);
+            });
+            if (!blocked) break;
+            waitCount += 1;
+            if (waitCount >= FALLBACK_LOCK_MAX_WAITS) throw storageBusyError();
+            await fallbackDelay();
+          }
+          if (!restart) {
+            record.holding = true;
+            writeFallbackLock(storage, record);
+            return await callback(storage, function () {
+              if (!fallbackLockIsOwned(storage, token)) throw storageBusyError();
+            });
+          }
+        } finally {
+          removeFallbackLock(storage, token);
+        }
+      }
+    }
+
+    function withOriginMutationLock(callback) {
+      var locks = null;
+      try { locks = windowObject.navigator && windowObject.navigator.locks; } catch (_error) {}
+      if (locks && typeof locks.request === "function") {
+        return locks.request(MUTATION_LOCK_NAME, { mode: "exclusive" }, function () {
+          return callback(getWindowLocalStorage(windowObject), null);
+        });
+      }
+      return withFallbackOriginLock(callback);
+    }
+
+    function queueMutation(callback) {
+      var operation = mutationTail.then(function () {
+        return withOriginMutationLock(callback);
+      }, function () {
+        return withOriginMutationLock(callback);
+      });
+      mutationTail = operation.then(function () {}, function () {});
+      return operation;
+    }
+
+    function persistMutation(mutator, onCommitted) {
+      return queueMutation(async function (storage, assertLockOwned) {
+        var latest = readLocalEnvelopeState(storage);
+        if (latest.unavailable) throw storageUnavailableError();
+        if (latest.invalid && !invalidStoredState) {
+          throw new TypeError("Saved Keep Tabs data changed and could not be read. Reload and try again.");
+        }
+        var previous = latest.invalid ? envelope : latest.envelope;
+        var nextEnvelope = mutator(previous);
+        await mutationCheckpoint();
+        if (assertLockOwned) assertLockOwned();
+        if (nextEnvelope === null) {
+          envelope = previous;
+          invalidStoredState = latest.invalid;
+          mutationErrorMessage = "";
+          return { changed: false, previous: previous, replacedInvalid: latest.invalid };
+        }
+        var saved;
+        try { saved = writeLocalEnvelope(storage, nextEnvelope); }
+        catch (_error) { throw storageUnavailableError(); }
+        envelope = saved;
+        invalidStoredState = false;
+        mutationErrorMessage = "";
+        var result = { changed: true, previous: previous, replacedInvalid: latest.invalid };
+        if (typeof onCommitted === "function") result.followup = onCommitted(result);
+        return result;
+      });
     }
 
     function setValidation(message) {
       validation.textContent = message || "";
       validation.hidden = !message;
+    }
+
+    function reportMutationFailure(error, editorFailure) {
+      var message = error && error.message ? error.message : STORAGE_UNAVAILABLE_MESSAGE;
+      mutationErrorMessage = message;
+      renderRules();
+      if (editorFailure) {
+        setValidation(message);
+        validation.focus();
+      }
     }
 
     function updatePushControls() {
@@ -616,6 +864,27 @@
       app.setVisibleThreadIds(OWNER_ID, ids, { resetPage: resetPage });
     }
 
+    function reconcileOwnedView() {
+      if (viewOwner !== OWNER_ID) return;
+      var active = ruleById(envelope.activeRuleId);
+      if (active) activateRule(active, false);
+      else app.clearVisibleThreadIds(OWNER_ID);
+    }
+
+    function refreshFromStorage() {
+      try {
+        var latest = readLocalEnvelopeState(getWindowLocalStorage(windowObject));
+        if (latest.unavailable) throw storageUnavailableError();
+        envelope = latest.envelope;
+        invalidStoredState = latest.invalid;
+        mutationErrorMessage = "";
+        reconcileOwnedView();
+      } catch (error) {
+        mutationErrorMessage = error && error.message ? error.message : STORAGE_UNAVAILABLE_MESSAGE;
+      }
+      renderRules();
+    }
+
     function createRuleControls(ruleId) {
       var item = createElement(documentObject, "li", "deal-radar-rule");
       item.setAttribute("data-radar-rule-id", ruleId);
@@ -630,12 +899,23 @@
       var show = createElement(documentObject, "button", "deal-radar-secondary", "Show matches");
       show.type = "button";
       show.setAttribute("data-radar-focus-key", "rule:" + ruleId + ":show");
-      show.addEventListener("click", function () {
-        var rule = ruleById(ruleId);
-        if (!rule) return;
-        persist({ schemaVersion: 1, activeRuleId: rule.id, rules: envelope.rules });
-        activateRule(rule, true);
-        renderRules();
+      show.addEventListener("click", async function () {
+        try {
+          var selectedRule = null;
+          var mutation = await persistMutation(function (latest) {
+            selectedRule = ruleByIdInEnvelope(latest, ruleId);
+            if (!selectedRule) return null;
+            return { schemaVersion: 1, activeRuleId: selectedRule.id, rules: latest.rules };
+          });
+          if (!mutation.changed) {
+            renderRules();
+            return;
+          }
+          activateRule(selectedRule, true);
+          renderRules();
+        } catch (error) {
+          reportMutationFailure(error, false);
+        }
       });
       var edit = createElement(documentObject, "button", "deal-radar-secondary", "Edit");
       edit.type = "button";
@@ -649,7 +929,7 @@
       remove.setAttribute("data-radar-focus-key", "rule:" + ruleId + ":delete");
       remove.addEventListener("click", function () {
         var rule = ruleById(ruleId);
-        if (rule) deleteRule(rule);
+        if (rule) return deleteRule(rule);
       });
       actions.appendChild(show);
       actions.appendChild(edit);
@@ -666,7 +946,8 @@
       var previousFocusKey = focusKey(documentObject.activeElement);
       clearButton.hidden = viewOwner !== OWNER_ID;
       openButton.setAttribute("aria-pressed", viewOwner === OWNER_ID ? "true" : "false");
-      if (invalidStoredState) stateNote.textContent = "Saved Keep Tabs data could not be read. Create a valid rule to replace it.";
+      if (mutationErrorMessage) stateNote.textContent = mutationErrorMessage;
+      else if (invalidStoredState) stateNote.textContent = "Saved Keep Tabs data could not be read. Create a valid rule to replace it.";
       else if (!envelope.rules.length) stateNote.textContent = "No rules yet. Create one to filter the current deals.";
       else if (envelope.activeRuleId && viewOwner === null) stateNote.textContent = "Your Keep Tabs rule is saved, but its view is not active.";
       else if (envelope.activeRuleId && viewOwner !== OWNER_ID) stateNote.textContent = "Another feature is controlling the deal list. Your Keep Tabs rule is still saved.";
@@ -751,17 +1032,36 @@
       return tenths;
     }
 
-    async function syncRemote(allowPermissionPrompt) {
+    async function syncRemoteEnvelope(projection, allowPermissionPrompt) {
       if (!notificationAdapter) return null;
       try {
-        notificationState = await notificationAdapter.saveRadarRules(projectRemoteEnvelope(envelope), {
+        await notificationAdapter.saveRadarRules(projection, {
           allowPermissionPrompt: Boolean(allowPermissionPrompt),
         });
-      } catch (_error) {
-        notificationState = notificationAdapter.getPublicState();
-      }
+      } catch (_error) {}
+      notificationState = notificationAdapter.getPublicState();
       renderSyncState();
       return notificationState;
+    }
+
+    async function syncRemoteConverged(projection, allowPermissionPrompt) {
+      await syncRemoteEnvelope(projection, allowPermissionPrompt);
+      var latest;
+      try { latest = readLocalEnvelopeState(getWindowLocalStorage(windowObject)); }
+      catch (_error) { return notificationState; }
+      if (latest.invalid || latest.unavailable) return notificationState;
+      envelope = latest.envelope;
+      invalidStoredState = false;
+      mutationErrorMessage = "";
+      reconcileOwnedView();
+      renderRules();
+      var latestProjection = projectRemoteEnvelope(latest.envelope);
+      if (remoteEnvelopesEqual(projection, latestProjection)) return notificationState;
+      return await syncRemoteConverged(latestProjection, false);
+    }
+
+    function syncRemote(allowPermissionPrompt) {
+      return syncRemoteConverged(projectRemoteEnvelope(envelope), allowPermissionPrompt);
     }
 
     async function retryRemoteSync() {
@@ -783,8 +1083,6 @@
     }
 
     async function saveEditor() {
-      var replacingInvalidStorage = invalidStoredState;
-      var oldRemote = projectRemoteEnvelope(envelope);
       try {
         var notifyAt = pushToggle.checked ? HEATS.filter(function (heat) {
           return notifyInputs.some(function (input) { return input.value === heat && input.checked; });
@@ -802,52 +1100,82 @@
           notifyAt: notifyAt,
         };
         validateCommonRule(rule, LOCAL_RULE_KEYS, true);
-        var priorRule = editingId ? ruleById(editingId) : null;
-        var rules = envelope.rules.slice();
-        if (editingId) rules = rules.map(function (candidate) { return candidate.id === editingId ? rule : candidate; });
-        else {
-          if (rules.length >= 5) throw new RangeError("You can save at most five rules.");
-          rules.push(rule);
-        }
-        persist({ schemaVersion: 1, activeRuleId: envelope.activeRuleId, rules: rules });
-        if (envelope.activeRuleId === rule.id && viewOwner === OWNER_ID) activateRule(rule, false);
+        var priorRule = null;
+        var mutation = await persistMutation(function (latest) {
+          priorRule = editingId ? ruleByIdInEnvelope(latest, editingId) : null;
+          if (editingId && !priorRule) {
+            throw new Error("This rule was deleted in another tab. Close the editor and try again.");
+          }
+          var rules = latest.rules.slice();
+          if (editingId) {
+            rules = rules.map(function (candidate) { return candidate.id === editingId ? rule : candidate; });
+          } else {
+            if (rules.length >= 5) throw new RangeError("You can save at most five rules.");
+            rules.push(rule);
+          }
+          return { schemaVersion: 1, activeRuleId: latest.activeRuleId, rules: rules };
+        }, function (result) {
+          var oldRemote = projectRemoteEnvelope(result.previous);
+          var newRemote = projectRemoteEnvelope(envelope);
+          var adapterMismatch = Boolean(notificationState && (
+            !remoteEnvelopesEqual(newRemote, notificationState.desiredRadarRules) ||
+            !remoteEnvelopesEqual(newRemote, notificationState.acknowledgedRadarRules)
+          ));
+          var terminalUnchanged = terminalSyncBlocked(newRemote, notificationState);
+          if (!terminalUnchanged && (
+            !remoteEnvelopesEqual(oldRemote, newRemote) || result.replacedInvalid && adapterMismatch
+          )) {
+            var firstEnable = Boolean(rule.notifyAt.length && (!priorRule || !priorRule.notifyAt.length));
+            return syncRemoteConverged(newRemote, firstEnable);
+          }
+          return null;
+        });
+        reconcileOwnedView();
         closeEditor("after-render");
         renderRules();
-        var newRemote = projectRemoteEnvelope(envelope);
-        var adapterMismatch = Boolean(notificationState && (
-          !remoteEnvelopesEqual(newRemote, notificationState.desiredRadarRules) ||
-          !remoteEnvelopesEqual(newRemote, notificationState.acknowledgedRadarRules)
-        ));
-        var terminalUnchanged = terminalSyncBlocked(newRemote, notificationState);
-        if (!terminalUnchanged && (
-          !remoteEnvelopesEqual(oldRemote, newRemote) || replacingInvalidStorage && adapterMismatch
-        )) {
-          var firstEnable = Boolean(rule.notifyAt.length && (!priorRule || !priorRule.notifyAt.length));
-          await syncRemote(firstEnable);
-        }
+        if (mutation.followup) mutation.followup.catch(function () {});
       } catch (error) {
-        setValidation(error && error.message ? error.message : "This rule could not be saved.");
-        validation.focus();
+        reportMutationFailure(error, true);
       }
     }
 
     async function deleteRule(rule) {
       if (typeof windowObject.confirm === "function" && !windowObject.confirm("Delete \"" + rule.name + "\"?")) return;
-      var oldRemote = projectRemoteEnvelope(envelope);
-      var wasActive = envelope.activeRuleId === rule.id;
-      var ruleIndex = envelope.rules.indexOf(rule);
-      var nextRule = envelope.rules[ruleIndex + 1] || envelope.rules[ruleIndex - 1] || null;
-      queueFocus([
-        nextRule ? "rule:" + nextRule.id + ":delete" : "toolbar:new",
-        "toolbar:new",
-        "dialog:close",
-      ]);
-      var rules = envelope.rules.filter(function (candidate) { return candidate.id !== rule.id; });
-      persist({ schemaVersion: 1, activeRuleId: wasActive ? null : envelope.activeRuleId, rules: rules });
-      if (editingId === rule.id) closeEditor(false);
-      if (wasActive) app.clearVisibleThreadIds(OWNER_ID);
-      renderRules();
-      if (!remoteEnvelopesEqual(oldRemote, projectRemoteEnvelope(envelope))) await syncRemote(false);
+      try {
+        var wasActive = false;
+        var nextRule = null;
+        var mutation = await persistMutation(function (latest) {
+          var currentRule = ruleByIdInEnvelope(latest, rule.id);
+          if (!currentRule) return null;
+          wasActive = latest.activeRuleId === rule.id;
+          var ruleIndex = latest.rules.indexOf(currentRule);
+          nextRule = latest.rules[ruleIndex + 1] || latest.rules[ruleIndex - 1] || null;
+          return {
+            schemaVersion: 1,
+            activeRuleId: wasActive ? null : latest.activeRuleId,
+            rules: latest.rules.filter(function (candidate) { return candidate.id !== rule.id; }),
+          };
+        }, function (result) {
+          var oldRemote = projectRemoteEnvelope(result.previous);
+          var newRemote = projectRemoteEnvelope(envelope);
+          return remoteEnvelopesEqual(oldRemote, newRemote) ? null : syncRemoteConverged(newRemote, false);
+        });
+        if (!mutation.changed) {
+          renderRules();
+          return;
+        }
+        queueFocus([
+          nextRule ? "rule:" + nextRule.id + ":delete" : "toolbar:new",
+          "toolbar:new",
+          "dialog:close",
+        ]);
+        if (editingId === rule.id) closeEditor(false);
+        reconcileOwnedView();
+        renderRules();
+        if (mutation.followup) mutation.followup.catch(function () {});
+      } catch (error) {
+        reportMutationFailure(error, false);
+      }
     }
 
     function closeDialog() {
@@ -857,8 +1185,8 @@
     }
 
     openButton.addEventListener("click", function () {
+      refreshFromStorage();
       returnFocus = documentObject.activeElement || openButton;
-      renderRules();
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
       closeButton.focus();
@@ -870,11 +1198,17 @@
     dialog.addEventListener("click", function (event) { if (event.target === dialog) closeDialog(); });
     newButton.addEventListener("click", function () { openEditor(null); });
     cancelButton.addEventListener("click", closeEditor);
-    saveButton.addEventListener("click", function () { saveEditor(); });
-    clearButton.addEventListener("click", function () {
-      persist({ schemaVersion: 1, activeRuleId: null, rules: envelope.rules });
-      app.clearVisibleThreadIds(OWNER_ID);
-      renderRules();
+    saveButton.addEventListener("click", function () { return saveEditor(); });
+    clearButton.addEventListener("click", async function () {
+      try {
+        await persistMutation(function (latest) {
+          return { schemaVersion: 1, activeRuleId: null, rules: latest.rules };
+        });
+        app.clearVisibleThreadIds(OWNER_ID);
+        renderRules();
+      } catch (error) {
+        reportMutationFailure(error, false);
+      }
     });
     pushToggle.addEventListener("change", function () {
       if (pushToggle.checked && !notifyInputs.some(function (input) { return input.checked; })) {
@@ -883,6 +1217,13 @@
       updatePushControls();
     });
     retryButton.addEventListener("click", retryCurrentRemoteSync);
+    if (typeof windowObject.addEventListener === "function") {
+      windowObject.addEventListener("storage", function (event) {
+        if (!event || event.key !== STORAGE_KEY) return;
+        refreshFromStorage();
+      });
+      windowObject.addEventListener("pagehide", removeOwnFallbackLock);
+    }
 
     app.subscribeViewOwner(function (owner) {
       viewOwner = owner;

@@ -238,6 +238,80 @@ function remoteProjection(localRules) {
   };
 }
 
+function createLockManager() {
+  const queues = new Map();
+  return {
+    request(name, options, callback) {
+      if (typeof options === "function") {
+        callback = options;
+        options = {};
+      }
+      const previous = queues.get(name) || Promise.resolve();
+      const current = previous.then(() => callback({ name, mode: options.mode || "exclusive" }));
+      queues.set(name, current.then(() => undefined, () => undefined));
+      return current;
+    },
+  };
+}
+
+function createSharedStorage(initialStorage = new Map()) {
+  const contexts = [];
+  let nextGetInterleaving = null;
+  let serverRules = { version: 1, rules: [] };
+  const serverPending = [];
+  return {
+    lockManager: createLockManager(),
+    remoteCalls: [],
+    serverPending,
+    storage: initialStorage,
+    getServerRules() { return JSON.parse(JSON.stringify(serverRules)); },
+    completeServerRequest(index) {
+      const pending = serverPending[index];
+      if (!pending || pending.completed) throw new Error("Missing pending server request");
+      pending.completed = true;
+      serverRules = JSON.parse(JSON.stringify(pending.envelope));
+      pending.resolve(serverRules);
+    },
+    interleaveOnNextGet(callback) { nextGetInterleaving = callback; },
+    connect(windowObject, failures) {
+      const localStorage = {
+        get length() { return initialStorage.size; },
+        key(index) { return Array.from(initialStorage.keys())[index] || null; },
+        getItem(key) {
+          if (failures.get) throw new Error("getItem unavailable");
+          const value = initialStorage.has(key) ? initialStorage.get(key) : null;
+          if (key === "deal-radar-v1") {
+            const interleaving = nextGetInterleaving;
+            nextGetInterleaving = null;
+            if (interleaving) interleaving();
+          }
+          return value;
+        },
+        setItem(key, value) {
+          if (failures.set) throw new Error("setItem unavailable");
+          const oldValue = initialStorage.has(key) ? initialStorage.get(key) : null;
+          const newValue = String(value);
+          initialStorage.set(key, newValue);
+          contexts.forEach((context) => {
+            if (context.windowObject === windowObject) return;
+            context.windowObject.__emitWindowEvent("storage", {
+              key,
+              oldValue,
+              newValue,
+              storageArea: context.localStorage,
+            });
+          });
+        },
+        removeItem(key) { initialStorage.delete(key); },
+      };
+      contexts.push({ windowObject, localStorage });
+      return localStorage;
+    },
+  };
+}
+
+let harnessSequence = 0;
+
 function createHarness(options = {}) {
   const documentObject = new MiniDocument();
   const rail = documentObject.createElement("div");
@@ -248,17 +322,13 @@ function createHarness(options = {}) {
     rule("11111111-1111-4111-8111-111111111111", "Laptop deals", "laptop"),
     rule("22222222-2222-4222-8222-222222222222", "Monitor deals", "monitor"),
   ];
-  const storage = options.storage || new Map();
+  const storageHub = options.storageHub || createSharedStorage(options.storage || new Map());
+  const storage = storageHub.storage;
   if (!storage.has("deal-radar-v1")) {
     storage.set("deal-radar-v1", Object.prototype.hasOwnProperty.call(options, "rawStorage")
       ? options.rawStorage
       : JSON.stringify({ schemaVersion: 1, activeRuleId: null, rules: savedRules }));
   }
-  const localStorage = {
-    getItem(key) { return storage.has(key) ? storage.get(key) : null; },
-    setItem(key, value) { storage.set(key, String(value)); },
-  };
-
   let snapshot = {
     deals: [
       { thread_id: "1", title: "Laptop sale", store: "Store", price: "$500", discount_percentage: 20, velocity_label: "hot" },
@@ -283,15 +353,47 @@ function createHarness(options = {}) {
     },
   };
 
+  const windowListeners = Object.create(null);
+  const storageFailures = options.storageFailures || { getter: false, get: false, set: false };
+  let uuidCalls = 0;
+  const lockUuid = `harness-lock-${++harnessSequence}`;
   const windowObject = {
     document: documentObject,
-    localStorage,
     DealsVelocityApp: app,
-    crypto: { randomUUID: () => "33333333-3333-4333-8333-333333333333" },
+    crypto: {
+      randomUUID() {
+        uuidCalls += 1;
+        return uuidCalls === 1 ? lockUuid : options.uuid || "33333333-3333-4333-8333-333333333333";
+      },
+    },
     confirm: () => true,
+    navigator: options.locks === false ? {} : { locks: storageHub.lockManager },
+    queueMicrotask: options.queueMicrotask || queueMicrotask,
+    setTimeout: options.setTimeout || setTimeout,
     __notificationStateJson: JSON.stringify(options.notificationState || notificationState()),
+    __autoResolveSaves: Boolean(options.autoResolveSaves),
+    __statefulServer: Boolean(options.statefulServer),
+    __remoteCalls: storageHub.remoteCalls,
+    __serverPending: storageHub.serverPending,
+    __tabLabel: options.tabLabel || "tab",
     __saveCalls: 0,
+    __savePayloads: [],
+    addEventListener(type, listener) {
+      (windowListeners[type] || (windowListeners[type] = [])).push(listener);
+    },
+    __emitWindowEvent(type, event) {
+      (windowListeners[type] || []).slice().forEach((listener) => listener(event));
+    },
   };
+  if (options.storageEvents === false) delete windowObject.addEventListener;
+  const localStorage = storageHub.connect(windowObject, storageFailures);
+  Object.defineProperty(windowObject, "localStorage", {
+    configurable: true,
+    get() {
+      if (storageFailures.getter) throw new Error("localStorage getter unavailable");
+      return localStorage;
+    },
+  });
   const context = vm.createContext({
     console,
     document: documentObject,
@@ -310,8 +412,41 @@ function createHarness(options = {}) {
           listener(state);
           return function () { listeners = listeners.filter(function (candidate) { return candidate !== listener; }); };
         },
-        saveRadarRules: function () {
+        saveRadarRules: function (envelope, options) {
           window.__saveCalls += 1;
+          var savedEnvelope = JSON.parse(JSON.stringify(envelope));
+          var savedOptions = JSON.parse(JSON.stringify(options || {}));
+          window.__savePayloads.push({ envelope: savedEnvelope, options: savedOptions });
+          window.__remoteCalls.push({ tab: window.__tabLabel, envelope: savedEnvelope, options: savedOptions });
+          if (window.__autoResolveSaves) {
+            state = Object.assign({}, state, {
+              desiredRadarRules: savedEnvelope,
+              acknowledgedRadarRules: savedEnvelope,
+              syncStatus: "synced",
+              errorCode: "",
+            });
+            listeners.slice().forEach(function (listener) { listener(state); });
+            return Promise.resolve(state);
+          }
+          if (window.__statefulServer) {
+            return new Promise(function (resolve) {
+              window.__serverPending.push({
+                envelope: savedEnvelope,
+                completed: false,
+                resolve: function (serverRules) {
+                  serverRules = JSON.parse(JSON.stringify(serverRules));
+                  state = Object.assign({}, state, {
+                    desiredRadarRules: serverRules,
+                    acknowledgedRadarRules: serverRules,
+                    syncStatus: "synced",
+                    errorCode: "",
+                  });
+                  listeners.slice().forEach(function (listener) { listener(state); });
+                  resolve(state);
+                }
+              });
+            });
+          }
           return new Promise(function (resolve) { resolvePending = resolve; });
         },
         __emit: function (json) {
@@ -357,7 +492,516 @@ async function flush() {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+function getStateNote(harness) {
+  return findElement(
+    [harness.document.body],
+    (element) => element.className === "deal-radar-state-note",
+  );
+}
+
+function saveButton(harness) {
+  return findElement([harness.document.body], (element) => element.textContent === "Save rule");
+}
+
+async function enablePush(harness) {
+  const toggle = harness.document.getElementById("deal-radar-push-enabled");
+  toggle.checked = true;
+  await toggle.emit("change");
+}
+
 (async function run() {
+  {
+    const createAId = "33333333-3333-4333-8333-333333333333";
+    const createBId = "44444444-4444-4444-8444-444444444444";
+    const storageHub = createSharedStorage();
+    let releaseHolder = null;
+    let markHolderPaused = null;
+    const holderPaused = new Promise((resolve) => { markHolderPaused = resolve; });
+    const tabA = createHarness({
+      storageHub,
+      locks: false,
+      uuid: createAId,
+      queueMicrotask(callback) {
+        releaseHolder = callback;
+        markHolderPaused();
+      },
+    });
+    let simulatedElapsed = 0;
+    const tabB = createHarness({
+      storageHub,
+      locks: false,
+      uuid: createBId,
+      setTimeout(callback) {
+        simulatedElapsed += 250;
+        queueMicrotask(callback);
+      },
+    });
+    await tabA.document.getElementById("deal-radar-button").click();
+    await tabB.document.getElementById("deal-radar-button").click();
+    await byFocusKey(tabA, "toolbar:new").click();
+    tabA.document.getElementById("deal-radar-name").value = "Paused holder";
+    tabA.document.getElementById("deal-radar-keywords").value = "paused";
+    await byFocusKey(tabB, "toolbar:new").click();
+    tabB.document.getElementById("deal-radar-name").value = "Waiting contender";
+    tabB.document.getElementById("deal-radar-keywords").value = "waiting";
+
+    const holder = saveButton(tabA).click();
+    await holderPaused;
+    const contender = saveButton(tabB).click();
+    await contender;
+    assert.equal(
+      JSON.parse(storageHub.storage.get("deal-radar-v1")).rules.length,
+      2,
+      "a contender cannot evict and overwrite a suspended fallback-lock holder",
+    );
+    assert.ok(simulatedElapsed > 10000, "the holder remains protected past the former ten-second lease");
+    assert.equal(
+      tabB.document.getElementById("deal-radar-validation").textContent,
+      "Keep Tabs is busy in another tab. Your saved rules were not changed. Try again.",
+      "the bounded contender fails closed instead of waiting forever",
+    );
+    assert.equal(tabB.document.getElementById("deal-radar-name").value, "Waiting contender");
+    releaseHolder();
+    await holder;
+    await saveButton(tabB).click();
+    const finalRules = JSON.parse(storageHub.storage.get("deal-radar-v1")).rules;
+    assert.deepEqual(
+      finalRules.map((entry) => entry.id),
+      ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", createAId, createBId],
+      "the suspended holder and waiting contender both commit exactly once",
+    );
+  }
+
+  {
+    const storageHub = createSharedStorage();
+    storageHub.storage.set("deal-radar-v1-lock:orphan", JSON.stringify({
+      id: "orphan",
+      token: "orphan-1",
+      choosing: false,
+      ticket: 1,
+      holding: true,
+    }));
+    const orphaned = createHarness({
+      storageHub,
+      locks: false,
+      setTimeout(callback) { queueMicrotask(callback); },
+    });
+    await orphaned.document.getElementById("deal-radar-button").click();
+    await byFocusKey(orphaned, "toolbar:new").click();
+    orphaned.document.getElementById("deal-radar-name").value = "Retained around orphan";
+    orphaned.document.getElementById("deal-radar-keywords").value = "orphan";
+    const before = storageHub.storage.get("deal-radar-v1");
+    await saveButton(orphaned).click();
+    assert.equal(storageHub.storage.get("deal-radar-v1"), before, "an orphaned holder cannot cause a stale write");
+    assert.equal(
+      orphaned.document.getElementById("deal-radar-validation").textContent,
+      "Keep Tabs is busy in another tab. Your saved rules were not changed. Try again.",
+    );
+    assert.equal(orphaned.document.getElementById("deal-radar-name").value, "Retained around orphan");
+  }
+
+  {
+    const storageHub = createSharedStorage();
+    let releaseHolder = null;
+    let markHolderPaused = null;
+    const holderPaused = new Promise((resolve) => { markHolderPaused = resolve; });
+    const leavingTab = createHarness({
+      storageHub,
+      locks: false,
+      queueMicrotask(callback) {
+        releaseHolder = callback;
+        markHolderPaused();
+      },
+    });
+    await leavingTab.document.getElementById("deal-radar-button").click();
+    await byFocusKey(leavingTab, "toolbar:new").click();
+    leavingTab.document.getElementById("deal-radar-name").value = "Retained after page hide";
+    leavingTab.document.getElementById("deal-radar-keywords").value = "hidden";
+    const before = storageHub.storage.get("deal-radar-v1");
+    const save = saveButton(leavingTab).click();
+    await holderPaused;
+    assert.ok(
+      Array.from(storageHub.storage.keys()).some((key) => key.indexOf("deal-radar-v1-lock:") === 0),
+      "the suspended fallback mutation owns a shared lock",
+    );
+    leavingTab.window.__emitWindowEvent("pagehide", {});
+    assert.equal(
+      Array.from(storageHub.storage.keys()).some((key) => key.indexOf("deal-radar-v1-lock:") === 0),
+      false,
+      "pagehide releases the tab's own fallback lock",
+    );
+    releaseHolder();
+    await save;
+    assert.equal(storageHub.storage.get("deal-radar-v1"), before, "a holder that lost ownership cannot stale-write");
+    assert.equal(leavingTab.document.getElementById("deal-radar-name").value, "Retained after page hide");
+  }
+
+  {
+    const createAId = "33333333-3333-4333-8333-333333333333";
+    const createBId = "44444444-4444-4444-8444-444444444444";
+    const storageHub = createSharedStorage();
+    const tabA = createHarness({ storageHub, statefulServer: true, tabLabel: "A", uuid: createAId });
+    const tabB = createHarness({ storageHub, statefulServer: true, tabLabel: "B", uuid: createBId });
+    await tabA.document.getElementById("deal-radar-button").click();
+    await tabB.document.getElementById("deal-radar-button").click();
+    await byFocusKey(tabA, "toolbar:new").click();
+    tabA.document.getElementById("deal-radar-name").value = "Push A";
+    tabA.document.getElementById("deal-radar-keywords").value = "a";
+    await enablePush(tabA);
+    await byFocusKey(tabB, "toolbar:new").click();
+    tabB.document.getElementById("deal-radar-name").value = "Push B";
+    tabB.document.getElementById("deal-radar-keywords").value = "b";
+    await enablePush(tabB);
+    await saveButton(tabA).click();
+    await saveButton(tabB).click();
+    await flush();
+    assert.deepEqual(
+      storageHub.serverPending.map((pending) => pending.envelope.rules.map((entry) => entry.id)),
+      [[createAId], [createAId, createBId]],
+    );
+
+    storageHub.completeServerRequest(1);
+    await flush();
+    storageHub.completeServerRequest(0);
+    await flush();
+    assert.equal(storageHub.serverPending.length, 3, "a stale completion schedules a convergence write");
+    assert.deepEqual(
+      storageHub.serverPending[2].envelope.rules.map((entry) => entry.id),
+      [createAId, createBId],
+      "the convergence write reapplies the latest shared projection",
+    );
+    assert.deepEqual(
+      storageHub.getServerRules().rules.map((entry) => entry.id),
+      [createAId],
+      "reverse completion temporarily leaves the stateful server stale",
+    );
+    assert.equal(
+      tabA.document.getElementById("deal-radar-sync-status").textContent,
+      "Deal Bell change pending \u2014 your previous notification settings may still be active.",
+      "the stale completion remains visibly divergent until convergence finishes",
+    );
+    storageHub.completeServerRequest(2);
+    await flush();
+    await flush();
+    assert.deepEqual(
+      storageHub.getServerRules().rules.map((entry) => entry.id),
+      [createAId, createBId],
+      "convergence restores the stateful server to the final local projection",
+    );
+    assert.deepEqual(
+      Array.from(tabA.window.DealNotifications.getPublicState().desiredRadarRules.rules, (entry) => entry.id),
+      [createAId, createBId],
+      "the convergence response reaches the initiating adapter",
+    );
+    assert.deepEqual(
+      Array.from(tabA.window.DealNotifications.getPublicState().acknowledgedRadarRules.rules, (entry) => entry.id),
+      [createAId, createBId],
+      "the convergence response acknowledges the final server projection",
+    );
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(tabA.window.DealNotifications.getPublicState().desiredRadarRules)),
+      remoteProjection(JSON.parse(storageHub.storage.get("deal-radar-v1")).rules),
+      "the adapter and shared local state converge on the same complete projection",
+    );
+    assert.equal(tabA.window.DealNotifications.getPublicState().syncStatus, "synced");
+    assert.equal(
+      findElement([tabA.document.body], (element) => element.className === "deal-radar-state-note").textContent,
+      "4 of 5 rules saved.",
+    );
+    assert.equal(
+      tabA.document.getElementById("deal-radar-sync-status").textContent,
+      "Deal Bell is synced with Keep Tabs.",
+      "the convergence response reconciles the initiating tab without a test-side assist",
+    );
+  }
+
+  for (const lockMode of ["web-locks", "storage-fallback"]) {
+    const firstId = "11111111-1111-4111-8111-111111111111";
+    const createAId = "33333333-3333-4333-8333-333333333333";
+    const createBId = "44444444-4444-4444-8444-444444444444";
+    const storageHub = createSharedStorage();
+    const tabA = createHarness({
+      storageHub,
+      autoResolveSaves: true,
+      tabLabel: "A",
+      uuid: createAId,
+      locks: lockMode === "web-locks",
+    });
+    const tabB = createHarness({
+      storageHub,
+      autoResolveSaves: true,
+      tabLabel: "B",
+      uuid: createBId,
+      locks: lockMode === "web-locks",
+    });
+    await tabA.document.getElementById("deal-radar-button").click();
+    await tabB.document.getElementById("deal-radar-button").click();
+    await byFocusKey(tabA, "toolbar:new").click();
+    tabA.document.getElementById("deal-radar-name").value = "Push tablets";
+    tabA.document.getElementById("deal-radar-keywords").value = "tablet";
+    await enablePush(tabA);
+    await byFocusKey(tabB, "toolbar:new").click();
+    tabB.document.getElementById("deal-radar-name").value = "Push phones";
+    tabB.document.getElementById("deal-radar-keywords").value = "phone";
+    await enablePush(tabB);
+
+    let nestedSave = null;
+    storageHub.interleaveOnNextGet(() => { nestedSave = saveButton(tabB).click(); });
+    await saveButton(tabA).click();
+    await nestedSave;
+    await flush();
+
+    const finalEnvelope = JSON.parse(storageHub.storage.get("deal-radar-v1"));
+    const finalProjection = remoteProjection(finalEnvelope.rules);
+    assert.deepEqual(
+      finalEnvelope.rules.map((entry) => entry.id),
+      [firstId, "22222222-2222-4222-8222-222222222222", createAId, createBId],
+      `${lockMode} controlled simultaneous creates retain both operations`,
+    );
+    assert.deepEqual(
+      storageHub.remoteCalls.map((call) => call.envelope.rules.map((entry) => entry.id)),
+      [[createAId], [createAId, createBId]],
+      `${lockMode} push projections are initiated in serialized local-commit order`,
+    );
+    assert.deepEqual(storageHub.remoteCalls[1].envelope, finalProjection, "the final remote call carries the merged projection");
+    assert.equal(
+      tabA.document.getElementById("deal-radar-sync-status").textContent,
+      "Deal Bell change pending \u2014 your previous notification settings may still be active.",
+      "a tab with a superseded acknowledgement reports divergence",
+    );
+    tabA.window.DealNotifications.__emit(JSON.stringify(notificationState({
+      desiredRadarRules: finalProjection,
+      acknowledgedRadarRules: finalProjection,
+    })));
+    assert.equal(
+      tabA.document.getElementById("deal-radar-sync-status").textContent,
+      "Deal Bell is synced with Keep Tabs.",
+      "the final merged acknowledgement reconciles the stale tab",
+    );
+  }
+
+  {
+    const firstId = "11111111-1111-4111-8111-111111111111";
+    const secondId = "22222222-2222-4222-8222-222222222222";
+    const storageHub = createSharedStorage();
+    const editingTab = createHarness({ storageHub });
+    const deletingTab = createHarness({ storageHub });
+    await editingTab.document.getElementById("deal-radar-button").click();
+    await deletingTab.document.getElementById("deal-radar-button").click();
+    await byFocusKey(editingTab, `rule:${firstId}:edit`).click();
+    editingTab.document.getElementById("deal-radar-name").value = "Serialized edit";
+    let nestedDelete = null;
+    storageHub.interleaveOnNextGet(() => {
+      nestedDelete = byFocusKey(deletingTab, `rule:${secondId}:delete`).click();
+    });
+    await saveButton(editingTab).click();
+    await nestedDelete;
+    await flush();
+    const finalRules = JSON.parse(storageHub.storage.get("deal-radar-v1")).rules;
+    assert.deepEqual(
+      finalRules.map((entry) => entry.name),
+      ["Serialized edit"],
+      "controlled edit/delete interleaving retains both independent operations",
+    );
+  }
+
+  {
+    const failureMessage = "Keep Tabs storage is unavailable. Your saved rules were not changed. Try again.";
+    const initialGetterFailures = { getter: true, get: false, set: false };
+    const getterFailure = createHarness({ storageFailures: initialGetterFailures, locks: false });
+    assert.ok(getterFailure.document.getElementById("deal-radar-button"), "a throwing storage getter never leaves a partial inert mount");
+    await getterFailure.document.getElementById("deal-radar-button").click();
+    assert.equal(getStateNote(getterFailure).textContent, failureMessage);
+
+    for (const failureKind of ["getter", "get", "set"]) {
+      for (const operation of ["create", "edit", "delete", "activate", "clear"]) {
+        const failures = { getter: false, get: false, set: false };
+        const harness = createHarness({ storageFailures: failures, locks: false });
+        await harness.document.getElementById("deal-radar-button").click();
+        const firstId = "11111111-1111-4111-8111-111111111111";
+        let retainedInput = null;
+        let action = null;
+        if (operation === "create") {
+          await byFocusKey(harness, "toolbar:new").click();
+          retainedInput = harness.document.getElementById("deal-radar-name");
+          retainedInput.value = "Retained create";
+          harness.document.getElementById("deal-radar-keywords").value = "create";
+          action = saveButton(harness);
+        } else if (operation === "edit") {
+          await byFocusKey(harness, `rule:${firstId}:edit`).click();
+          retainedInput = harness.document.getElementById("deal-radar-name");
+          retainedInput.value = "Retained edit";
+          action = saveButton(harness);
+        } else if (operation === "delete") {
+          action = byFocusKey(harness, `rule:${firstId}:delete`);
+        } else if (operation === "activate") {
+          action = byFocusKey(harness, `rule:${firstId}:show`);
+        } else {
+          await byFocusKey(harness, `rule:${firstId}:show`).click();
+          action = byFocusKey(harness, "toolbar:clear");
+        }
+        const before = harness.storage.get("deal-radar-v1");
+        failures[failureKind] = true;
+        await assert.doesNotReject(action.click(), `${failureKind} ${operation} failure is contained`);
+        await flush();
+        assert.equal(harness.storage.get("deal-radar-v1"), before, `${failureKind} ${operation} leaves storage unchanged`);
+        if (retainedInput) {
+          assert.match(retainedInput.value, /^Retained /, `${failureKind} ${operation} retains editor input`);
+          assert.equal(harness.document.getElementById("deal-radar-validation").textContent, failureMessage);
+        } else {
+          assert.equal(getStateNote(harness).textContent, failureMessage, `${failureKind} ${operation} exposes recoverable status`);
+          assert.strictEqual(harness.document.activeElement, action, `${failureKind} ${operation} retains action focus`);
+        }
+      }
+    }
+  }
+
+  {
+    const firstId = "11111111-1111-4111-8111-111111111111";
+    const tabletId = "33333333-3333-4333-8333-333333333333";
+    const storageHub = createSharedStorage();
+    const tabA = createHarness({ storageHub });
+    const tabB = createHarness({ storageHub });
+    await tabA.document.getElementById("deal-radar-button").click();
+    await tabB.document.getElementById("deal-radar-button").click();
+
+    await byFocusKey(tabB, `rule:${firstId}:edit`).click();
+    const tabBName = tabB.document.getElementById("deal-radar-name");
+    tabBName.value = "Laptops edited";
+    assert.strictEqual(tabB.document.activeElement, tabBName);
+
+    await byFocusKey(tabA, "toolbar:new").click();
+    tabA.document.getElementById("deal-radar-name").value = "Tablets";
+    tabA.document.getElementById("deal-radar-keywords").value = "tablet";
+    const tabASave = findElement([tabA.document.body], (element) => element.textContent === "Save rule");
+    await tabASave.click();
+
+    const tabBState = findElement(
+      [tabB.document.body],
+      (element) => element.className === "deal-radar-state-note",
+    );
+    assert.equal(tabBState.textContent, "3 of 5 rules saved.", "a storage event refreshes the stale tab");
+    assert.ok(byFocusKey(tabB, `rule:${tabletId}:edit`), "the concurrent create appears without a reload");
+    assert.equal(tabBName.value, "Laptops edited", "storage refresh preserves the in-progress editor");
+    assert.strictEqual(tabB.document.activeElement, tabBName, "storage refresh preserves editor focus");
+
+    const tabBSave = findElement([tabB.document.body], (element) => element.textContent === "Save rule");
+    await tabBSave.click();
+    const storedRules = JSON.parse(storageHub.storage.get("deal-radar-v1")).rules;
+    assert.deepEqual(
+      storedRules.map((entry) => entry.name),
+      ["Laptops edited", "Monitor deals", "Tablets"],
+      "editing from a previously stale tab preserves an unrelated concurrent create",
+    );
+
+    const reloaded = createHarness({ storageHub });
+    await reloaded.document.getElementById("deal-radar-button").click();
+    assert.ok(byFocusKey(reloaded, `rule:${tabletId}:edit`), "the concurrent create survives reload");
+  }
+
+  {
+    const firstId = "11111111-1111-4111-8111-111111111111";
+    const secondId = "22222222-2222-4222-8222-222222222222";
+    const tabletId = "33333333-3333-4333-8333-333333333333";
+    const storageHub = createSharedStorage();
+    const tabA = createHarness({ storageHub });
+    const staleTab = createHarness({ storageHub, storageEvents: false });
+    await tabA.document.getElementById("deal-radar-button").click();
+    await staleTab.document.getElementById("deal-radar-button").click();
+
+    await byFocusKey(tabA, "toolbar:new").click();
+    tabA.document.getElementById("deal-radar-name").value = "Tablets";
+    tabA.document.getElementById("deal-radar-keywords").value = "tablet";
+    await findElement([tabA.document.body], (element) => element.textContent === "Save rule").click();
+    await byFocusKey(tabA, `rule:${tabletId}:show`).click();
+    await byFocusKey(tabA, `rule:${secondId}:delete`).click();
+
+    const staleState = findElement(
+      [staleTab.document.body],
+      (element) => element.className === "deal-radar-state-note",
+    );
+    assert.equal(staleState.textContent, "2 of 5 rules saved.", "the delayed-event tab retains its startup snapshot");
+    await byFocusKey(staleTab, `rule:${firstId}:edit`).click();
+    staleTab.document.getElementById("deal-radar-name").value = "Laptops edited after delay";
+    await findElement([staleTab.document.body], (element) => element.textContent === "Save rule").click();
+
+    const stored = JSON.parse(storageHub.storage.get("deal-radar-v1"));
+    assert.equal(stored.activeRuleId, tabletId, "an unrelated stale edit preserves the latest active rule");
+    assert.deepEqual(
+      stored.rules.map((entry) => entry.name),
+      ["Laptops edited after delay", "Tablets"],
+      "a stale edit preserves both a concurrent create and an unrelated delete",
+    );
+  }
+
+  {
+    const firstId = "11111111-1111-4111-8111-111111111111";
+    const storageHub = createSharedStorage();
+    const editingTab = createHarness({ storageHub });
+    const deletingTab = createHarness({ storageHub });
+    await editingTab.document.getElementById("deal-radar-button").click();
+    await deletingTab.document.getElementById("deal-radar-button").click();
+    await byFocusKey(editingTab, `rule:${firstId}:edit`).click();
+    const editingName = editingTab.document.getElementById("deal-radar-name");
+    editingName.value = "Unsaved edit";
+
+    await byFocusKey(deletingTab, `rule:${firstId}:delete`).click();
+    assert.equal(editingName.value, "Unsaved edit", "a concurrent delete does not replace editor input");
+    assert.strictEqual(editingTab.document.activeElement, editingName);
+    await findElement([editingTab.document.body], (element) => element.textContent === "Save rule").click();
+    const deletedState = JSON.parse(storageHub.storage.get("deal-radar-v1"));
+    assert.equal(deletedState.rules.some((entry) => entry.id === firstId), false, "a stale edit cannot resurrect a deleted rule");
+    assert.equal(
+      editingTab.document.getElementById("deal-radar-validation").textContent,
+      "This rule was deleted in another tab. Close the editor and try again.",
+    );
+    assert.equal(editingName.value, "Unsaved edit", "the conflict remains recoverable in the editor");
+  }
+
+  {
+    const initialRules = [
+      rule("11111111-1111-4111-8111-111111111111", "One", "one"),
+      rule("22222222-2222-4222-8222-222222222222", "Two", "two"),
+      rule("33333333-3333-4333-8333-333333333333", "Three", "three"),
+      rule("44444444-4444-4444-8444-444444444444", "Four", "four"),
+    ];
+    const initialStorage = new Map([["deal-radar-v1", JSON.stringify({
+      schemaVersion: 1,
+      activeRuleId: null,
+      rules: initialRules,
+    })]]);
+    const storageHub = createSharedStorage(initialStorage);
+    const tabA = createHarness({
+      storageHub,
+      uuid: "55555555-5555-4555-8555-555555555555",
+    });
+    const staleTab = createHarness({
+      storageHub,
+      storageEvents: false,
+      uuid: "66666666-6666-4666-8666-666666666666",
+    });
+    await staleTab.document.getElementById("deal-radar-button").click();
+    await byFocusKey(staleTab, "toolbar:new").click();
+    const staleName = staleTab.document.getElementById("deal-radar-name");
+    staleName.value = "Six";
+    staleTab.document.getElementById("deal-radar-keywords").value = "six";
+
+    await tabA.document.getElementById("deal-radar-button").click();
+    await byFocusKey(tabA, "toolbar:new").click();
+    tabA.document.getElementById("deal-radar-name").value = "Five";
+    tabA.document.getElementById("deal-radar-keywords").value = "five";
+    await findElement([tabA.document.body], (element) => element.textContent === "Save rule").click();
+
+    await findElement([staleTab.document.body], (element) => element.textContent === "Save rule").click();
+    const saved = JSON.parse(storageHub.storage.get("deal-radar-v1"));
+    const validation = staleTab.document.getElementById("deal-radar-validation");
+    assert.equal(saved.rules.length, 5, "the cap is enforced against current storage");
+    assert.equal(saved.rules.some((entry) => entry.name === "Six"), false);
+    assert.equal(validation.textContent, "You can save at most five rules.");
+    assert.equal(staleName.value, "Six", "a cap conflict retains the in-progress editor");
+    assert.strictEqual(staleTab.document.activeElement, validation);
+  }
+
   const harness = createHarness();
   const firstId = "11111111-1111-4111-8111-111111111111";
   const secondId = "22222222-2222-4222-8222-222222222222";
