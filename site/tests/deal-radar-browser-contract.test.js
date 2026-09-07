@@ -511,6 +511,65 @@ async function enablePush(harness) {
 
 (async function run() {
   {
+    const storageHub = createSharedStorage();
+    const requestLock = storageHub.lockManager.request.bind(storageHub.lockManager);
+    let releaseSave;
+    storageHub.lockManager.request = (name, options, callback) => new Promise((resolve, reject) => {
+      releaseSave = () => requestLock(name, options, callback).then(resolve, reject);
+    });
+    const harness = createHarness({ storageHub, autoResolveSaves: true });
+    await harness.document.getElementById("deal-radar-button").click();
+    await byFocusKey(harness, "toolbar:new").click();
+    harness.document.getElementById("deal-radar-name").value = "Tablet deals";
+    harness.document.getElementById("deal-radar-keywords").value = "tablet";
+    const pendingSave = saveButton(harness).click();
+    await flush();
+    await byFocusKey(harness, "rule:11111111-1111-4111-8111-111111111111:edit").click();
+    harness.document.getElementById("deal-radar-name").value = "Unsubmitted laptop edit";
+    releaseSave();
+    await pendingSave;
+    await flush();
+    const saved = JSON.parse(harness.storage.get("deal-radar-v1"));
+    assert.deepEqual(saved.rules.map((entry) => entry.name), ["Laptop deals", "Monitor deals", "Tablet deals"],
+      "a queued new-rule save cannot replace the rule opened while its origin lock was pending");
+    assert.equal(findElement([harness.document.body], (element) => element.className === "deal-radar-editor").hidden, false,
+      "completion of an earlier save leaves the newly opened editor visible");
+    assert.equal(harness.document.getElementById("deal-radar-name").value, "Unsubmitted laptop edit",
+      "completion of an earlier save preserves the new draft");
+  }
+
+  {
+    function largeRule(id) {
+      return Object.assign(rule(id, "Long criteria", "unused"), {
+        keywords: Array.from({ length: 5 }, (_, index) => String(index) + "😀".repeat(39)),
+        stores: Array.from({ length: 5 }, (_, index) => String(index) + "😺".repeat(39)),
+        excludeTerms: Array.from({ length: 5 }, (_, index) => String(index) + "💡".repeat(39)),
+      });
+    }
+    const harness = createHarness({
+      rules: [
+        largeRule("11111111-1111-4111-8111-111111111111"),
+        largeRule("22222222-2222-4222-8222-222222222222"),
+        largeRule("33333333-3333-4333-8333-333333333333"),
+      ],
+      uuid: "44444444-4444-4444-8444-444444444444",
+    });
+    const before = harness.storage.get("deal-radar-v1");
+    await harness.document.getElementById("deal-radar-button").click();
+    await byFocusKey(harness, "toolbar:new").click();
+    const next = largeRule("44444444-4444-4444-8444-444444444444");
+    harness.document.getElementById("deal-radar-name").value = "Fourth";
+    harness.document.getElementById("deal-radar-keywords").value = next.keywords.join(",");
+    harness.document.getElementById("deal-radar-stores").value = next.stores.join(",");
+    harness.document.getElementById("deal-radar-exclusions").value = next.excludeTerms.join(",");
+    await saveButton(harness).click();
+    const validation = findElement([harness.document.body], (element) => element.className === "deal-radar-validation");
+    assert.equal(validation.textContent, "Keep Tabs saved state is too large.",
+      "the envelope limit is a validation error, not an unavailable storage error");
+    assert.equal(harness.storage.get("deal-radar-v1"), before, "oversized state preserves all saved rules");
+    assert.equal(harness.document.getElementById("deal-radar-name").value, "Fourth", "the failed draft is retained");
+  }
+  {
     const createAId = "33333333-3333-4333-8333-333333333333";
     const createBId = "44444444-4444-4444-8444-444444444444";
     const storageHub = createSharedStorage();

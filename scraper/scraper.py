@@ -47,7 +47,7 @@ _ABS_DATE_RE = re.compile(
 )
 _YESTERDAY_RE = re.compile(r"Yesterday\s+(\d{1,2}):(\d{2})\s*(AM|PM)", re.IGNORECASE)
 _TODAY_RE = re.compile(r"Today\s+(\d{1,2}):(\d{2})\s*(AM|PM)", re.IGNORECASE)
-_HOURS_AGO_RE = re.compile(r"(\d+)\s*h\s*ago", re.IGNORECASE)
+_HOURS_AGO_RE = re.compile(r"(\d+)\s*h(?:\s*\d+\s*m)?\s*ago", re.IGNORECASE)
 _MINUTES_AGO_RE = re.compile(r"(\d+)\s*m\s*ago", re.IGNORECASE)
 _CURRENCY_AMOUNT_RE = re.compile(r"\$\s*(\d[\d,]*(?:\.\d+)?)")
 
@@ -83,7 +83,10 @@ def _parse_int(value: Optional[str], default: int = 0) -> int:
     if not value:
         return default
     digits = re.sub(r"[^\d]", "", value)
-    return int(digits) if digits else default
+    if not digits:
+        return default
+    number = int(digits)
+    return -number if value.lstrip().startswith(("-", "\u2212")) else number
 
 
 def _parse_price_to_float(price_str: Optional[str]) -> Optional[float]:
@@ -107,7 +110,7 @@ def _parse_time_to_datetime(time_str: str, reference_date: datetime) -> Optional
 
     Handles absolute dates ("Jun 18, 2026 03:17 AM"), relative dates
     ("Yesterday 07:27 PM", "Today 04:18 AM"), and relative times
-    ("2h ago", "30m ago"). Slickdeals times are already UTC.
+    ("2h ago", "30m ago", "2h 30m ago"). Slickdeals times are already UTC.
     """
     if not time_str:
         return None

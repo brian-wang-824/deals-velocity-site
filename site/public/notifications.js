@@ -39,6 +39,8 @@
   };
   var publicStateListeners = [];
   var lastPublicState = null;
+  var memoryDisableIntent = null;
+  var memoryDisablePreviousToken = "";
 
   function utf8ByteLength(value) {
     var text = String(value);
@@ -184,12 +186,12 @@
   }
 
   function acknowledgedRadarRules() {
-    var installation = readInstallation() || readProvisionalInstallation();
-    if (installation) return radarRulesForInstallation(installation);
     var intent = readIntent();
     if (intent && intent.kind === "disable" && intent.previousRadarRules) {
       try { return validateRadarRules(intent.previousRadarRules); } catch (_error) {}
     }
+    var installation = readInstallation() || readProvisionalInstallation();
+    if (installation) return radarRulesForInstallation(installation);
     return cloneRadarRules(EMPTY_RADAR_RULES);
   }
 
@@ -213,7 +215,7 @@
     return deepFreeze({
       supported: isSupported(),
       permission: typeof Notification === "undefined" ? "unsupported" : Notification.permission,
-      enrolled: Boolean(readInstallation()),
+      enrolled: Boolean(readInstallation()) && !(intent && intent.kind === "disable"),
       busy: userActionInProgress,
       broadThresholds: desiredThresholds(),
       desiredRadarRules: desired,
@@ -301,14 +303,42 @@
   function readIntent() {
     try {
       var value = JSON.parse(localStorage.getItem(INTENT_STORAGE_KEY) || "null");
+      if (memoryDisableIntent) {
+        if (!value || value.token === memoryDisablePreviousToken || value.token === memoryDisableIntent.token) {
+          return memoryDisableIntent;
+        }
+        memoryDisableIntent = null;
+      }
       if (!value || !value.token || !value.kind) return null;
       if (value.kind === "enable" && !value.radarRules) {
         value.radarRules = radarRulesForInstallation(readInstallation() || readProvisionalInstallation());
       }
       return value;
     } catch (_error) {
-      return null;
+      return memoryDisableIntent;
     }
+  }
+
+  function writeIntent(intent) {
+    try {
+      localStorage.setItem(INTENT_STORAGE_KEY, JSON.stringify(intent));
+      memoryDisableIntent = null;
+    } catch (error) {
+      if (intent.kind !== "disable") throw error;
+      // Revocation must still run when storage is full or blocked. Keep its
+      // retry credentials in this window until durable storage works again.
+      if (!memoryDisableIntent) {
+        var previous = readIntent();
+        memoryDisablePreviousToken = previous ? previous.token : "";
+      }
+      memoryDisableIntent = intent;
+    }
+  }
+
+  function removeInstallationCredentials() {
+    [STORAGE_KEY, PROVISIONAL_STORAGE_KEY].forEach(function (key) {
+      try { localStorage.removeItem(key); } catch (_error) {}
+    });
   }
 
   function disableCleanupIsPending(intent) {
@@ -330,7 +360,7 @@
       errorCode: "",
       retryable: true,
     };
-    localStorage.setItem(INTENT_STORAGE_KEY, JSON.stringify(intent));
+    writeIntent(intent);
     publishPublicState();
     return intent;
   }
@@ -356,7 +386,7 @@
     intent.errorCode = "";
     intent.retryable = false;
     if (intent.kind === "disable") intent.previousRadarRules = cloneRadarRules(EMPTY_RADAR_RULES);
-    localStorage.setItem(INTENT_STORAGE_KEY, JSON.stringify(intent));
+    writeIntent(intent);
     publishPublicState();
   }
 
@@ -366,7 +396,7 @@
     intent.errorCode = error && error.code ? String(error.code).slice(0, 80) :
       error && /timed out/i.test(String(error.message || "")) ? "timeout" : "sync_failed";
     intent.retryable = !TERMINAL_INTENT_ERROR_CODES[intent.errorCode];
-    localStorage.setItem(INTENT_STORAGE_KEY, JSON.stringify(intent));
+    writeIntent(intent);
     publishPublicState();
   }
 
@@ -429,6 +459,7 @@
       controller.abort();
     }, API_TIMEOUT_MS) : null;
     var response;
+    var result;
     try {
       response = await fetch(config.edgeFunctionUrl.replace(/\/$/, "") + path, {
         method: "POST",
@@ -436,13 +467,16 @@
         body: serializedBody,
         signal: controller ? controller.signal : undefined,
       });
+      result = await response.json().catch(function (error) {
+        if (timedOut) throw error;
+        return {};
+      });
     } catch (error) {
       if (timedOut) throw new Error("Notification service request timed out.");
       throw error;
     } finally {
       if (timeout) clearTimeout(timeout);
     }
-    var result = await response.json().catch(function () { return {}; });
     if (!response.ok) {
       var error = new Error(result.error || "Notification service request failed.");
       error.status = response.status;
@@ -581,7 +615,7 @@
     }
     intent.cleanupCredentials = cleanup;
     if (intentIsCurrent(intent)) {
-      localStorage.setItem(INTENT_STORAGE_KEY, JSON.stringify(intent));
+      writeIntent(intent);
     }
   }
 
@@ -645,8 +679,7 @@
       } catch (error) {
         if (!remoteError) remoteError = error;
       }
-      localStorage.removeItem(STORAGE_KEY);
-      localStorage.removeItem(PROVISIONAL_STORAGE_KEY);
+      removeInstallationCredentials();
       currentIntent.cleanupCredentials = failedCleanup;
       if (remoteError) failIntent(currentIntent, remoteError);
       else completeIntent(currentIntent);
@@ -972,8 +1005,7 @@
     var firstError = null;
     var resolveLocalCleanup;
     var localCleanupSettled = new Promise(function (resolve) { resolveLocalCleanup = resolve; });
-    localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem(PROVISIONAL_STORAGE_KEY);
+    removeInstallationCredentials();
     applyThresholds([]);
     selectionsDirty = false;
     status.textContent = cleanupCredentials.length

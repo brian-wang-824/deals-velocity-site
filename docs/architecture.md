@@ -52,6 +52,8 @@ The producer, Edge validator, and browser independently validate their boundary 
 
 The core renders 25 deals per page and preserves the server-computed order when sorting by velocity.
 It validates no more than 1,000 deals, uses a 15-second published-data timeout, and rejects stale or mismatched pointer/snapshot pairs.
+Successful polls reapply the posted-time window even when the publication is unchanged.
+Rendering preserves keyboard focus on the same ticket when present, or moves it to the results summary when that ticket leaves the visible page.
 
 `window.DealsVelocityApp` is frozen and exposes only these methods:
 
@@ -109,6 +111,7 @@ The feature stores one schema-version-1 compact baseline in IndexedDB database `
 The baseline contains at most 1,000 unique IDs, limits each ID to 128 Unicode code points, and is capped at 256 KiB.
 First use seeds silently, visible polling advances the acknowledgement without a briefing, and hidden polling does not acknowledge unseen data.
 On visibility return, a newer snapshot is compared once with the last visibly acknowledged baseline in one read/write transaction.
+When background polling was suspended, the next accepted snapshot also qualifies if its publication time is no later than the browser's recorded return time.
 A baseline more than 72 hours old is silently reseeded, while a baseline exactly 72 hours old remains eligible.
 The briefing reports new, heated-up, cooled, and left-frontpage counts plus at most three positive vote movers.
 New, heated, and cooled categories may own the shared grid view, while left-frontpage remains count-only because those deals are absent.
@@ -125,6 +128,9 @@ Normal processing claims at most 100 rows, the database function caps a claim at
 Transient failures are scheduled five minutes later, endpoint `404` or `410` permanently fails delivery and removes the stale subscription, and provider `413` permanently fails only that delivery.
 An accepted push-service response is not proof that the device displayed the notification.
 Existing broad threshold alerts and targeted Keep Tabs alerts share the same installation and outbox without adding a per-rule query.
+Notification request deadlines include response-body reading.
+Turning off Deal Bell still unsubscribes locally when browser storage is full or blocked; remote cleanup credentials remain private in that window's memory until storage becomes writable or cleanup succeeds.
+If storage and remote cleanup both remain unavailable, closing that window loses the in-memory cleanup retry.
 
 ## Trust and privacy boundaries
 

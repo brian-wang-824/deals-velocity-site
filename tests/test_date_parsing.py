@@ -38,6 +38,20 @@ class TestParseTimeToDatetime(unittest.TestCase):
         result = _parse_time_to_datetime("2h ago", self.scraped_at)
         self.assertEqual(result, datetime(2026, 6, 22, 10, 0, 0))
 
+    def test_compound_hours_and_minutes_ago(self):
+        for label in ("2h 30m ago", "2h30m ago", "2H 30M AGO"):
+            with self.subTest(label=label):
+                self.assertEqual(
+                    _parse_time_to_datetime(label, self.scraped_at),
+                    datetime(2026, 6, 22, 9, 30, 0),
+                )
+
+    def test_compound_relative_time_crosses_midnight(self):
+        self.assertEqual(
+            _parse_time_to_datetime("13h 30m ago", self.scraped_at),
+            datetime(2026, 6, 21, 22, 30, 0),
+        )
+
     def test_minutes_ago(self):
         result = _parse_time_to_datetime("45m ago", self.scraped_at)
         self.assertEqual(result, datetime(2026, 6, 22, 11, 15, 0))
@@ -62,6 +76,11 @@ class TestParseHelpers(unittest.TestCase):
         self.assertEqual(_parse_int(None), 0)
         self.assertEqual(_parse_int(""), 0)
         self.assertEqual(_parse_int("no digits here"), 0)
+
+    def test_parse_int_preserves_signed_vote_counts(self):
+        for value, expected in (("-5", -5), ("\u22125", -5), ("+5", 5), ("-1,234 votes", -1234)):
+            with self.subTest(value=value):
+                self.assertEqual(_parse_int(value), expected)
 
     def test_parse_price_to_float(self):
         self.assertEqual(_parse_price_to_float("$149.99"), 149.99)

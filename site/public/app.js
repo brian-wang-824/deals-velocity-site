@@ -313,6 +313,11 @@ function applyFiltersAndSort() {
 function renderDeals() {
   if (dealsViewState !== "ready") return;
 
+  const focusedElement = document.activeElement;
+  const focusedCard = focusedElement && els.dealsList.contains(focusedElement) && focusedElement.closest
+    ? focusedElement.closest(".ticket")
+    : null;
+  const focusedThreadId = focusedCard ? focusedCard.getAttribute("data-thread-id") : null;
   const filtered = applyFiltersAndSort();
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   currentPage = Math.min(currentPage, totalPages);
@@ -333,6 +338,13 @@ function renderDeals() {
   els.dealsList.setAttribute("aria-busy", "false");
 
   renderPagination(totalPages);
+  if (focusedThreadId !== null) {
+    const replacement = Array.from(els.dealsList.querySelectorAll(".ticket")).find(
+      (card) => card.getAttribute("data-thread-id") === focusedThreadId,
+    );
+    const focusTarget = replacement ? replacement.querySelector(".ticket-name") : els.resultsMeta;
+    if (focusTarget) focusTarget.focus({ preventScroll: true });
+  }
 }
 
 function renderDealCard(d) {
@@ -1023,7 +1035,10 @@ async function loadDeals(options) {
   const focusLoading = Boolean(options && options.focusLoading);
   if (!silent) renderLoadingState(focusLoading);
   try {
-    return await getPublishedDealsLoader().load();
+    const result = await getPublishedDealsLoader().load();
+    // Posted-time filters advance with the clock even between publications.
+    if (silent && !result.updated) renderDeals();
+    return result;
   } catch (err) {
     if (!silent) {
       dealsViewState = "error";

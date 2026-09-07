@@ -171,8 +171,14 @@ function createHarness(options = {}) {
   };
   const localStorage = {
     getItem(key) { return storage.has(key) ? storage.get(key) : null; },
-    removeItem(key) { storage.delete(key); },
-    setItem(key, value) { storage.set(key, String(value)); },
+    removeItem(key) {
+      if (options.storageRemove) options.storageRemove(key);
+      storage.delete(key);
+    },
+    setItem(key, value) {
+      if (options.storageWrite) options.storageWrite(key, value);
+      storage.set(key, String(value));
+    },
   };
   const fetch = async (url, request) => {
     const call = { url, body: JSON.parse(request.body), signal: request.signal };
@@ -912,6 +918,154 @@ async function testTimedOutReconciliationReleasesNextSave() {
   assert.equal(harness.elements["notification-status"].textContent, "Deal Bell is on for 1 heat level.");
 }
 
+async function testResponseBodyTimeoutReleasesSaveControls() {
+  const bodyStarted = deferred();
+  const stalledBody = deferred();
+  let aborted = false;
+  const harness = createHarness({
+    hasSubscription: false,
+    apiTimeoutMs: 25,
+    async fetch(call, number) {
+      if (number > 1) return response(200, { installationId: "installation", managementSecret: "secret" });
+      call.signal.addEventListener("abort", () => {
+        aborted = true;
+        stalledBody.resolve();
+      }, { once: true });
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          bodyStarted.resolve();
+          await stalledBody.promise;
+          if (aborted) throw new Error("aborted");
+          return { installationId: "installation", managementSecret: "secret" };
+        },
+      };
+    },
+  });
+
+  await flush();
+  harness.input("hot").checked = true;
+  const firstSave = harness.elements["notification-enable"].emit("click");
+  await bodyStarted.promise;
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  const wasStillBusy = harness.elements["notification-enable"].disabled;
+  // Settle the fixture even on the original implementation so failure leaves no hanging work.
+  stalledBody.resolve();
+  await firstSave;
+  assert.equal(wasStillBusy, false, "reading a stalled response body must release Save controls at the deadline");
+  assert.equal(aborted, true, "the response body remains covered by the request abort timer");
+  assert.match(harness.elements["notification-status"].textContent, /timed out/i);
+  assert.equal(harness.window.DealNotifications.getPublicState().busy, false);
+
+  await harness.elements["notification-enable"].emit("click");
+  assert.equal(harness.calls.length, 2, "a later Save can acquire the released notification lock");
+  assert.equal(harness.elements["notification-status"].textContent, "Deal Bell is on for 1 heat level.");
+}
+
+async function testDisableSurvivesStorageWriteFailure() {
+  let storageBlocked = false;
+  const harness = createHarness({
+    installation: {
+      installationId: "installation",
+      managementSecret: "secret",
+      thresholds: ["hot"],
+      validatedAt: Date.now(),
+    },
+    storageWrite() {
+      if (storageBlocked) throw new Error("QuotaExceededError");
+    },
+  });
+  await flush();
+  storageBlocked = true;
+  await harness.elements["notification-disable"].emit("click");
+  await flush();
+  assert.equal(harness.currentSubscription(), null, "storage quota cannot prevent browser unsubscribe");
+  assert.equal(harness.calls.length, 1, "remote revocation still uses the already-read credentials");
+  assert.equal(harness.calls[0].url.endsWith("/disable"), true);
+  assert.equal(harness.elements["notification-status"].textContent, "Deal Bell is off.");
+  assert.equal(harness.window.DealNotifications.getPublicState().enrolled, false);
+  assert.equal(harness.window.DealNotifications.getPublicState().busy, false);
+}
+
+async function testDisableRetriesAfterStorageBecomesWritable() {
+  let storageBlocked = false;
+  const harness = createHarness({
+    installation: {
+      installationId: "installation",
+      managementSecret: "secret",
+      thresholds: ["hot"],
+      radarRules: radarEnvelope(),
+      validatedAt: Date.now(),
+    },
+    storageWrite() { if (storageBlocked) throw new Error("SecurityError"); },
+    storageRemove() { if (storageBlocked) throw new Error("SecurityError"); },
+    async fetch() {
+      return storageBlocked ? response(503, { error: "Offline" }) : response(200, { ok: true });
+    },
+  });
+
+  await flush();
+  storageBlocked = true;
+  await harness.elements["notification-disable"].emit("click");
+  await flush();
+  assert.equal(harness.currentSubscription(), null);
+  assert.equal(harness.window.DealNotifications.getPublicState().enrolled, false);
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "error");
+  assert.equal(harness.window.DealNotifications.getPublicState().acknowledgedRadarRules.rules.length, 1);
+
+  const failedCalls = harness.calls.length;
+  storageBlocked = false;
+  await harness.window.emit("focus");
+  await flush();
+  assert.equal(harness.calls.length, failedCalls + 1, "pending remote revocation survives the storage failure in this window");
+  assert.equal(harness.calls.every((call) => call.url.endsWith("/disable")), true);
+  assert.equal(harness.elements["notification-status"].textContent, "Deal Bell is off.");
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "synced");
+  assert.equal(harness.window.DealNotifications.getPublicState().acknowledgedRadarRules.rules.length, 0);
+  assert.equal(JSON.parse(harness.storage.get("deal-alert-notification-intent-v1")).state, "complete");
+  assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
+}
+
+async function testStorageFailureDisableYieldsToNewerCrossWindowEnable() {
+  const storage = new Map();
+  const subscriptionState = {};
+  const locks = createLockManager();
+  let storageBlocked = false;
+  const first = createHarness({
+    storage,
+    subscriptionState,
+    locks,
+    installation: {
+      installationId: "installation",
+      managementSecret: "secret",
+      thresholds: ["hot"],
+      validatedAt: Date.now(),
+    },
+    storageWrite() { if (storageBlocked) throw new Error("QuotaExceededError"); },
+    async fetch() { return response(503, { error: "Offline" }); },
+  });
+  await flush();
+  storageBlocked = true;
+  await first.elements["notification-disable"].emit("click");
+  await flush();
+  const priorCalls = first.calls.length;
+
+  storageBlocked = false;
+  const second = createHarness({ storage, subscriptionState, locks });
+  await flush();
+  second.input("hot").checked = true;
+  await second.elements["notification-enable"].emit("click");
+  await flush();
+  await first.window.emit("focus");
+  await flush();
+
+  assert.equal(first.calls.length, priorCalls, "the obsolete in-memory disable must not revoke a newer enrollment");
+  assert.equal(first.currentSubscription() !== null, true);
+  assert.equal(first.window.DealNotifications.getPublicState().enrolled, true);
+  assert.equal(first.elements["notification-status"].textContent, "Deal Bell is on for this device.");
+}
+
 function radarRule(keyword = "laptop", id = "11111111-1111-4111-8111-111111111111") {
   return {
     id,
@@ -1434,6 +1588,10 @@ async function testInvalidRemoteRuleNeverStartsAnIntent() {
   await runTest("provisional enrollment recovery", testProvisionalEnrollmentRecoversAfterNewerSaveFailure);
   await runTest("Disable cleanup retry", testFailedDisableCleanupRetriesOnRefresh);
   await runTest("API timeout releases lock", testTimedOutReconciliationReleasesNextSave);
+  await runTest("response body timeout releases Save controls", testResponseBodyTimeoutReleasesSaveControls);
+  await runTest("Disable survives storage write failure", testDisableSurvivesStorageWriteFailure);
+  await runTest("Disable retries when storage becomes writable", testDisableRetriesAfterStorageBecomesWritable);
+  await runTest("storage-failed Disable yields to newer cross-window Enable", testStorageFailureDisableYieldsToNewerCrossWindowEnable);
   await runTest("targeted-only public adapter enrollment", testTargetedOnlyEnrollmentUsesPublicAdapter);
   await runTest("Radar JSONB compatibility and byte boundary", testRadarJsonbCompatibilityAndBoundaryValidation);
   await runTest("background Radar permission outcome", testRadarSaveWithoutPermissionPromptReturnsStableState);

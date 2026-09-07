@@ -281,20 +281,20 @@ def dispatch_notifications(snapshot: dict) -> bool:
         print("Notification dispatch not configured; skipping.")
         return False
 
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(snapshot, separators=(",", ":")).encode("utf-8"),
-        headers={"Content-Type": "application/json", "X-Scrape-Secret": secret},
-        method="POST",
-    )
     try:
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(snapshot, separators=(",", ":")).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Scrape-Secret": secret},
+            method="POST",
+        )
         with urllib.request.urlopen(request, timeout=60) as response:
             if not 200 <= response.status < 300:
                 print(f"WARNING: notification dispatch returned HTTP {response.status}.")
                 return False
         print("Notification snapshot dispatched.")
         return True
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         print(f"WARNING: notification dispatch failed: {exc}")
         return False
 

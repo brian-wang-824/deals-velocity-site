@@ -612,6 +612,8 @@
     var disabled = false;
     var latestSnapshot = null;
     var hiddenSnapshotPending = false;
+    var wasHidden = documentObject && documentObject.visibilityState === "hidden";
+    var returnCutoffMs = null;
     var hasQueuedVisibleAcknowledgement = false;
     var activeCategory = null;
     var currentBriefing = null;
@@ -738,11 +740,27 @@
         hiddenSnapshotPending = true;
         return;
       }
-      queueAcknowledgement(snapshot, hasQueuedVisibleAcknowledgement ? "poll" : "initial");
+      var mode = hasQueuedVisibleAcknowledgement ? "poll" : "initial";
+      if (returnCutoffMs !== null) {
+        // Background polling may be suspended; only pre-return publications count as unseen data.
+        if (mode === "poll" && Date.parse(snapshot.scrapedAt) <= returnCutoffMs) mode = "return";
+        returnCutoffMs = null;
+      }
+      queueAcknowledgement(snapshot, mode);
     }
     function handleVisibilityChange() {
-      if (disabled || isHidden() || !hiddenSnapshotPending || !latestSnapshot) return;
+      if (disabled) return;
+      if (isHidden()) {
+        wasHidden = true;
+        returnCutoffMs = null;
+        return;
+      }
+      if (!wasHidden) return;
+      wasHidden = false;
+      returnCutoffMs = now();
+      if (!hiddenSnapshotPending || !latestSnapshot) return;
       hiddenSnapshotPending = false;
+      returnCutoffMs = null;
       queueAcknowledgement(latestSnapshot, hasQueuedVisibleAcknowledgement ? "return" : "initial");
     }
     function handleOwnerChange(ownerId) {

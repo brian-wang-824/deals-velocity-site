@@ -1,9 +1,11 @@
 """End-to-end scraper orchestration tests with all network edges mocked."""
 
+import io
 import json
 import os
 import sys
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -13,6 +15,7 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import run_scrape
+from scraper import scraper as scraper_module
 from scraper.scraper import Deal, parse_deals
 
 
@@ -81,6 +84,83 @@ def _context(state=None, parent_version=PARENT_VERSION, state_version=PARENT_VER
 
 
 class TestRunScrapeEndToEnd(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipIf(scraper_module.httpx is None, "httpx not installed")
+    async def test_frontpage_signed_votes_and_compound_age_reach_publication(self):
+        html = """<div class="dealCard" data-threadid="1">
+          <a class="dealCard__title" href="/f/1-falling">Falling deal</a>
+          <span class="dealCardSocialControls__voteCount">-5</span>
+          <span class="dealCard__timestamp">2h 30m ago</span>
+        </div>"""
+        initial = {
+            "schema_version": 1,
+            "snapshots": [{"scraped_at": "2026-07-18T12:50:00Z", "votes": {"1": -1}}],
+        }
+        captured = {}
+        requests = []
+
+        def frontpage(request):
+            requests.append(request.url.path)
+            return scraper_module.httpx.Response(200, text=html)
+
+        def publish(snapshot, state, parent_version):
+            captured.update({"snapshot": snapshot, "state": state})
+            return _publication(snapshot)
+
+        async with scraper_module.httpx.AsyncClient(
+            transport=scraper_module.httpx.MockTransport(frontpage)
+        ) as client:
+            async def fetch():
+                return await scraper_module.fetch_frontpage_deals(client=client)
+
+            with (
+                patch.object(run_scrape, "datetime", _FixedDateTime),
+                patch.object(scraper_module, "datetime", _FixedDateTime),
+                patch.object(run_scrape, "fetch_publication_context", return_value=_context(initial)),
+                patch.object(run_scrape, "fetch_frontpage_deals", side_effect=fetch),
+                patch.object(run_scrape, "publish_snapshot", side_effect=publish),
+                patch.object(run_scrape, "dispatch_notifications", return_value=True),
+            ):
+                await run_scrape.run()
+
+        self.assertEqual(requests, ["/"])
+        deal = captured["snapshot"]["deals"][0]
+        self.assertEqual(deal["votes"], -5)
+        self.assertEqual(deal["vote_delta"], -4)
+        self.assertEqual(deal["recent_velocity"], -24.0)
+        self.assertIsNone(deal["velocity_label"])
+        self.assertEqual(deal["posted_time"], "2026-07-18T10:30:00Z")
+        self.assertEqual(deal["momentum_story"]["sparkline_votes"][-1], -5)
+        self.assertEqual(captured["state"]["snapshots"][-1]["votes"], {"1": -5})
+
+    async def test_malformed_notification_url_preserves_successful_run(self):
+        output = io.StringIO()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "SUPABASE_NOTIFICATION_PROCESS_URL": "not-a-url",
+                    "SCRAPE_DISPATCH_SECRET": "fixture-secret",
+                },
+                clear=True,
+            ),
+            patch.object(run_scrape, "datetime", _FixedDateTime),
+            patch.object(run_scrape, "fetch_publication_context", return_value=run_scrape._empty_publication_context()),
+            patch.object(run_scrape, "fetch_frontpage_deals", return_value=[_fake_deal("1", 10)]),
+            patch.object(
+                run_scrape,
+                "publish_snapshot",
+                side_effect=lambda snapshot, _state, _parent: _publication(snapshot),
+            ) as publish,
+            patch.object(run_scrape.urllib.request, "urlopen") as urlopen,
+            redirect_stdout(output),
+        ):
+            await run_scrape.run()
+
+        publish.assert_called_once()
+        urlopen.assert_not_called()
+        self.assertIn("WARNING: notification dispatch failed:", output.getvalue())
+        self.assertIn("Scraped 1 deals from the frontpage.", output.getvalue())
+
     async def test_repeated_frontpage_cards_publish_one_observation_per_deal(self):
         fixture = (Path(__file__).parent / "fixtures" / "frontpage_sample.html").read_text()
         html = fixture.replace("</body>", fixture + "</body>")

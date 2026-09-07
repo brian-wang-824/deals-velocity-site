@@ -353,6 +353,7 @@ function browserElement(id, initialValue, focusState) {
     textContent: "",
     attributes: {},
     buttons: [],
+    cards: [],
     focusCount: 0,
     retryButton: null,
     addEventListener: (event, listener) => {
@@ -365,6 +366,7 @@ function browserElement(id, initialValue, focusState) {
     contains: (candidate) => (
       candidate === element ||
       element.buttons.includes(candidate) ||
+      element.cards.some((card) => card.link === candidate) ||
       candidate === element.retryButton
     ),
     focus: () => {
@@ -375,7 +377,9 @@ function browserElement(id, initialValue, focusState) {
       if (selector === ".retry-button") return element.retryButton;
       return null;
     },
-    querySelectorAll: () => element.buttons.filter((button) => !button.disabled),
+    querySelectorAll: (selector) => selector === ".ticket"
+      ? element.cards
+      : element.buttons.filter((button) => !button.disabled),
   };
 
   Object.defineProperty(element, "innerHTML", {
@@ -383,12 +387,27 @@ function browserElement(id, initialValue, focusState) {
     set: (value) => {
       const removedFocusedChild = (
         element.buttons.includes(focusState.activeElement) ||
+        element.cards.some((card) => card.link === focusState.activeElement) ||
         focusState.activeElement === element.retryButton
       );
       html = value;
       element.buttons = [];
+      element.cards = [];
       element.retryButton = null;
       if (removedFocusedChild) focusState.activeElement = null;
+      if (id === "deals-list") {
+        for (const match of value.matchAll(/<article class="ticket" data-thread-id="([^"]+)"/g)) {
+          const card = {
+            getAttribute: (name) => name === "data-thread-id" ? match[1] : null,
+            querySelector: (selector) => selector === ".ticket-name" ? card.link : null,
+          };
+          card.link = {
+            closest: (selector) => selector === ".ticket" ? card : null,
+            focus: () => { focusState.activeElement = card.link; },
+          };
+          element.cards.push(card);
+        }
+      }
       if (id === "deals-list" && /class="retry-button"/.test(value)) {
         const retryListeners = {};
         const retryButton = {
@@ -500,7 +519,7 @@ function createBrowserApp(browserResponses, options = {}) {
   const context = {
     AbortController,
     console: { error: () => {} },
-    Date,
+    Date: options.Date || Date,
     document,
     fetch: requests.fetchImpl,
     Intl,
@@ -648,6 +667,54 @@ async function testBrowserRefreshPreservesControlsAndPage() {
     callsBeforeRetry + 1,
     "a silent timeout must release the request so the next poll can retry",
   );
+}
+
+async function testBrowserRefreshPreservesDealFocus() {
+  const now = Date.now();
+  const time = new Date(now).toISOString();
+  const nextTime = new Date(now + 60000).toISOString();
+  const deal = browserDeal(1, new Date(now - 3600000).toISOString(), "hot", 2);
+  const responses = [
+    jsonResponse(publication(VERSION_ONE, snapshotPath(VERSION_ONE), time, 1)),
+    jsonResponse({ scraped_at: time, count: 1, deals: [deal] }),
+    jsonResponse(publication(VERSION_TWO, snapshotPath(VERSION_TWO), nextTime, 1)),
+    jsonResponse({ scraped_at: nextTime, count: 1, deals: [deal] }),
+    jsonResponse(publication(VERSION_THREE, snapshotPath(VERSION_THREE), nextTime, 0)),
+    jsonResponse({ scraped_at: nextTime, count: 0, deals: [] }),
+  ];
+  const { elements, document, intervalTimers } = createBrowserApp(responses);
+  await flush();
+  const oldLink = elements["deals-list"].cards[0].link;
+  oldLink.focus();
+  const poll = intervalTimers.find((timer) => timer.delay === 60000);
+  await poll.callback();
+  const replacement = elements["deals-list"].cards[0].link;
+  assert.notStrictEqual(replacement, oldLink);
+  assert.strictEqual(document.activeElement, replacement, "refresh must preserve focus on the same deal");
+  await poll.callback();
+  assert.strictEqual(document.activeElement, elements["results-meta"], "a departed focused deal must move focus to the results summary");
+}
+
+async function testUnchangedPublicationAgesPostedWindow() {
+  let now = Date.now();
+  class TestDate extends Date { static now() { return now; } }
+  const time = new Date(now).toISOString();
+  const deal = browserDeal(1, new Date(now - 3 * 3600000 + 20000).toISOString(), "hot", 2);
+  const pointer = publication(VERSION_ONE, snapshotPath(VERSION_ONE), time, 1);
+  const { elements, intervalTimers, requests } = createBrowserApp([
+    jsonResponse(pointer),
+    jsonResponse({ scraped_at: time, count: 1, deals: [deal] }),
+    jsonResponse(pointer),
+  ], { Date: TestDate });
+  await flush();
+  elements["posted-window"].value = "3h";
+  elements["posted-window"].emit("change");
+  assert.strictEqual(elements["deals-list"].cards.length, 1);
+  elements.search.focus();
+  now += 60000;
+  await intervalTimers.find((timer) => timer.delay === 60000).callback();
+  assert.strictEqual(elements["deals-list"].cards.length, 0, "unchanged publications must still age the posted window");
+  assert.strictEqual(requests.calls.length, 3, "aging must not download an unchanged snapshot");
 }
 
 async function testBrowserControlsPreserveInitialLoadStateUntilSnapshot() {
@@ -928,6 +995,8 @@ async function main() {
   await testSnapshotTimeoutPreservesLastSnapshot();
   await testMalformedRefreshPreservesLastSnapshot();
   await testBrowserRefreshPreservesControlsAndPage();
+  await testBrowserRefreshPreservesDealFocus();
+  await testUnchangedPublicationAgesPostedWindow();
   await testBrowserControlsPreserveInitialLoadStateUntilSnapshot();
   await testBrowserTimeoutAndRetryPendingState();
   await testBrowserSnapshotTimeoutShowsSafeError();

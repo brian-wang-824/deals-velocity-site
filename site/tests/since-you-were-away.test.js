@@ -702,6 +702,40 @@ async function testHiddenFirstUseAndFailureIsolation() {
   assert.strictEqual(failingDocument.dealsList.id, "deals-list", "feature failure leaves the core grid intact");
 }
 
+async function testSuspendedPollingCatchUpAfterVisibilityReturn() {
+  const fixtures = fixtureSnapshots();
+  const documentObject = new FakeDocument("visible");
+  const storage = createMemoryStorage();
+  const app = createFakeApp(fixtures.initial);
+  let now = NOW_MS;
+  const controller = createSinceAwayController({ app, document: documentObject, storage, now: () => now });
+  await controller.whenIdle();
+  assert.equal(controller.view.element.hidden, true, "first use seeds silently");
+
+  documentObject.setVisibility("hidden");
+  documentObject.setVisibility("visible");
+  app.emitSnapshot(fixtures.hiddenLatest);
+  await controller.whenIdle();
+  assert.equal(controller.view.element.hidden, false,
+    "a publication created while away produces a briefing even if its fetch finishes after visibility returns");
+  assert.deepEqual(controller.getBriefing().newIds, ["return-new"]);
+  assert.deepEqual(controller.getBriefing().heatedIds, ["common"]);
+  assert.equal(storage.getRecord().publication, VERSION_E, "catch-up still commits the atomic acknowledgement");
+
+  findByClass(controller.view.element, "since-away-dismiss").emit("click");
+  documentObject.setVisibility("hidden");
+  documentObject.setVisibility("visible");
+  now += HOUR_MS;
+  app.emitSnapshot(snapshot("f".repeat(64), "2026-08-09T18:30:00.000Z", [
+    deal("later", 3, "hot", "Created after returning"),
+  ]));
+  await controller.whenIdle();
+  assert.equal(controller.view.element.hidden, true,
+    "a later publication created after return remains an ordinary visible poll");
+  assert.equal(controller.getBriefing(), null);
+  assert.equal(storage.getRecord().publication, "f".repeat(64));
+}
+
 async function testStaleReturnReseedsAndRemovesPriorBriefing() {
   const fixtures = fixtureSnapshots();
   const documentObject = new FakeDocument("visible");
@@ -1210,6 +1244,7 @@ async function main() {
   await testControllerVisibilityViewsAndDismissal();
   await testExtremeGainDisplayStaysExact();
   await testHiddenFirstUseAndFailureIsolation();
+  await testSuspendedPollingCatchUpAfterVisibilityReturn();
   await testStaleReturnReseedsAndRemovesPriorBriefing();
   await testIndexedDbCommitPrecedesControllerRender();
   await testSameVersionAcknowledgementRefreshesAge();

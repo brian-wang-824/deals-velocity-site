@@ -530,6 +530,8 @@
     var snapshot = app.getCurrentSnapshot();
     var viewOwner = null;
     var editingId = null;
+    var editorSession = 0;
+    var savingEditor = false;
     var returnFocus = openButton;
     var editorReturnFocusKey = "toolbar:new";
     var notificationAdapter = windowObject.DealNotifications || null;
@@ -786,8 +788,9 @@
           mutationErrorMessage = "";
           return { changed: false, previous: previous, replacedInvalid: latest.invalid };
         }
+        var validEnvelope = validateLocalEnvelope(nextEnvelope);
         var saved;
-        try { saved = writeLocalEnvelope(storage, nextEnvelope); }
+        try { saved = writeLocalEnvelope(storage, validEnvelope); }
         catch (_error) { throw storageUnavailableError(); }
         envelope = saved;
         invalidStoredState = false;
@@ -855,7 +858,7 @@
         retryButton.hidden = true;
       }
       retryButton.disabled = Boolean(notificationState.busy || terminalBlocked);
-      saveButton.disabled = Boolean(notificationState.busy);
+      saveButton.disabled = savingEditor || Boolean(notificationState.busy);
       updatePushControls();
     }
 
@@ -984,6 +987,7 @@
     }
 
     function openEditor(rule) {
+      editorSession += 1;
       editorReturnFocusKey = focusKey(documentObject.activeElement) || "toolbar:new";
       editingId = rule ? rule.id : null;
       editorTitle.textContent = rule ? "Edit rule" : "New rule";
@@ -1003,6 +1007,7 @@
     }
 
     function closeEditor(restoreMode) {
+      editorSession += 1;
       editingId = null;
       editor.hidden = true;
       setValidation("");
@@ -1083,13 +1088,16 @@
     }
 
     async function saveEditor() {
+      if (savingEditor) return;
+      var savedEditingId = editingId;
+      var savedEditorSession = editorSession;
       try {
         var notifyAt = pushToggle.checked ? HEATS.filter(function (heat) {
           return notifyInputs.some(function (input) { return input.value === heat && input.checked; });
         }) : [];
         if (pushToggle.checked && !notifyAt.length) notifyAt = [minHeatInput.value];
         var rule = {
-          id: editingId || generateUuid(windowObject),
+          id: savedEditingId || generateUuid(windowObject),
           name: nameInput.value.trim(),
           keywords: parseTerms(keywordsInput.value),
           stores: parseTerms(storesInput.value),
@@ -1100,15 +1108,17 @@
           notifyAt: notifyAt,
         };
         validateCommonRule(rule, LOCAL_RULE_KEYS, true);
+        savingEditor = true;
+        saveButton.disabled = true;
         var priorRule = null;
         var mutation = await persistMutation(function (latest) {
-          priorRule = editingId ? ruleByIdInEnvelope(latest, editingId) : null;
-          if (editingId && !priorRule) {
+          priorRule = savedEditingId ? ruleByIdInEnvelope(latest, savedEditingId) : null;
+          if (savedEditingId && !priorRule) {
             throw new Error("This rule was deleted in another tab. Close the editor and try again.");
           }
           var rules = latest.rules.slice();
-          if (editingId) {
-            rules = rules.map(function (candidate) { return candidate.id === editingId ? rule : candidate; });
+          if (savedEditingId) {
+            rules = rules.map(function (candidate) { return candidate.id === savedEditingId ? rule : candidate; });
           } else {
             if (rules.length >= 5) throw new RangeError("You can save at most five rules.");
             rules.push(rule);
@@ -1131,11 +1141,14 @@
           return null;
         });
         reconcileOwnedView();
-        closeEditor("after-render");
+        if (editorSession === savedEditorSession) closeEditor("after-render");
         renderRules();
         if (mutation.followup) mutation.followup.catch(function () {});
       } catch (error) {
-        reportMutationFailure(error, true);
+        reportMutationFailure(error, editorSession === savedEditorSession);
+      } finally {
+        savingEditor = false;
+        saveButton.disabled = Boolean(notificationState && notificationState.busy);
       }
     }
 
