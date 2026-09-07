@@ -182,14 +182,18 @@ def _scraped_at_fallback(scraped_at: datetime) -> datetime:
 
 
 def parse_deals(html: str, scraped_at: Optional[datetime] = None) -> list[Deal]:
-    """Parse deal cards from Slickdeals frontpage HTML."""
+    """Parse unique deals in source order, keeping the first card per thread."""
     scraped_at = scraped_at or datetime.now(timezone.utc)
     soup = BeautifulSoup(html, "lxml")
     deals: list[Deal] = []
+    seen_thread_ids: set[str] = set()
 
     for card in soup.select("div.dealCard[data-threadid]"):
         thread_id = card.get("data-threadid")
         if not thread_id:
+            continue
+        thread_id = str(thread_id)
+        if thread_id in seen_thread_ids:
             continue
 
         title_el = card.select_one("a.dealCard__title")
@@ -233,7 +237,7 @@ def parse_deals(html: str, scraped_at: Optional[datetime] = None) -> list[Deal]:
 
         deals.append(
             Deal(
-                thread_id=str(thread_id),
+                thread_id=thread_id,
                 title=title,
                 url=url,
                 store=store,
@@ -251,6 +255,7 @@ def parse_deals(html: str, scraped_at: Optional[datetime] = None) -> list[Deal]:
                 scraped_at=scraped_at,
             )
         )
+        seen_thread_ids.add(thread_id)
 
     return deals
 

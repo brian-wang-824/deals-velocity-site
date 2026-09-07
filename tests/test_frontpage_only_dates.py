@@ -49,6 +49,20 @@ FRONTPAGE_HTML = """
 
 @unittest.skipUnless(HTTPX_AVAILABLE, "httpx not installed in this environment")
 class TestFrontpageOnlyDateFetch(unittest.IsolatedAsyncioTestCase):
+    async def test_fetch_limit_counts_unique_deals(self):
+        call_log = []
+        first_card = FRONTPAGE_HTML.split('<div class="dealCard" data-threadid="2002"')[0]
+
+        def handler(request):
+            call_log.append(request.url.path)
+            return httpx.Response(200, text=first_card + FRONTPAGE_HTML)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            deals = await fetch_frontpage_deals(client=client, limit=2)
+
+        self.assertEqual(call_log, ["/"])
+        self.assertEqual([deal.thread_id for deal in deals], ["2001", "2002"])
+
     async def test_fetch_frontpage_deals_makes_only_frontpage_request(self):
         call_log = []
 

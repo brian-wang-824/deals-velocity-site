@@ -214,6 +214,9 @@ The browser rejects malformed, stale, mismatched, oversized, or superseded data 
 
 An empty frontpage result intentionally leaves the current publication unchanged.
 For other failures, distinguish source fetching, private state retrieval, payload validation, compare-and-swap conflict, storage, and publication registration before retrying.
+The frontpage can repeat a deal card; the parser keeps the first card for each thread ID before building state or enriching the public snapshot.
+If a run reports `Scrape returned duplicate thread_id`, verify it is running the parser with this normalization rather than relaxing the publication validator.
+A source HTTP 403 is a separate access failure; duplicate-card normalization does not resolve it.
 
 ### State recovery reports an older version
 

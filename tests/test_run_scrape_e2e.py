@@ -13,7 +13,7 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import run_scrape
-from scraper.scraper import Deal
+from scraper.scraper import Deal, parse_deals
 
 
 FIXED_NOW = datetime(2026, 7, 18, 13, 0, 0, tzinfo=timezone.utc)
@@ -81,6 +81,35 @@ def _context(state=None, parent_version=PARENT_VERSION, state_version=PARENT_VER
 
 
 class TestRunScrapeEndToEnd(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_frontpage_cards_publish_one_observation_per_deal(self):
+        fixture = (Path(__file__).parent / "fixtures" / "frontpage_sample.html").read_text()
+        html = fixture.replace("</body>", fixture + "</body>")
+        parsed_deals = parse_deals(html, scraped_at=FIXED_NOW)
+        captured = {}
+
+        def publish(snapshot, state, parent_version):
+            captured.update({"snapshot": snapshot, "state": state})
+            return _publication(snapshot)
+
+        with (
+            patch.object(run_scrape, "datetime", _FixedDateTime),
+            patch.object(run_scrape, "fetch_publication_context", return_value=run_scrape._empty_publication_context()),
+            patch.object(run_scrape, "fetch_frontpage_deals", return_value=parsed_deals),
+            patch.object(run_scrape, "publish_snapshot", side_effect=publish),
+            patch.object(run_scrape, "dispatch_notifications", return_value=True) as notify,
+        ):
+            await run_scrape.run()
+
+        snapshot = captured["snapshot"]
+        self.assertEqual(snapshot["count"], 3)
+        self.assertEqual(len(snapshot["deals"]), 3)
+        self.assertEqual(
+            {deal["thread_id"]: deal["votes"] for deal in snapshot["deals"]},
+            {"1001": 128, "1002": 3, "1003": 1},
+        )
+        self.assertEqual(captured["state"]["snapshots"][-1]["votes"], {"1001": 128, "1002": 3, "1003": 1})
+        notify.assert_called_once_with(snapshot)
+
     async def test_first_run_publishes_baseline_then_dispatches_same_snapshot(self):
         calls = []
         published = {}

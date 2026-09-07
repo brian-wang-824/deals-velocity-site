@@ -25,6 +25,15 @@ class TestParseDeals(unittest.TestCase):
         self.assertTrue(all(d.thread_id for d in self.deals))
         self.assertNotIn("No Thread ID", [d.title for d in self.deals])
 
+    def test_repeated_cards_keep_first_record_and_source_order(self):
+        repeated = FIXTURE.replace("Amazing Widget 50% Off", "Repeated Widget").replace(
+            ">128<", ">999<"
+        )
+        for extra_html in (FIXTURE, repeated):
+            with self.subTest(conflicting_fields=extra_html == repeated):
+                html = FIXTURE.replace("</body>", extra_html + "</body>")
+                self.assertEqual(parse_deals(html, scraped_at=SCRAPED_AT), self.deals)
+
     def test_fully_populated_card_fields(self):
         deal = next(d for d in self.deals if d.thread_id == "1001")
         self.assertEqual(deal.title, "Amazing Widget 50% Off")

@@ -34,6 +34,8 @@ Operational configuration and deployment procedures live in [Operations](operati
 11. After durable publication, the scraper optionally sends the same public snapshot to notification processing; failure is logged but does not invalidate publication.
 
 An empty scrape never replaces the current publication.
+The frontpage parser emits one observation per thread ID, preserving source order and the first card's complete record when the source repeats a deal.
+Compact-state and publication validators still reject duplicate IDs that reach those boundaries.
 If the newest private state is missing or corrupt, the deal-data function searches retained publications for the newest valid state and returns it with the current parent version so the next successful publish repairs lineage.
 
 ## Publication and storage contracts
