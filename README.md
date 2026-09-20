@@ -47,7 +47,8 @@ See [Architecture](docs/architecture.md) for component contracts and [Operations
 
 ## Local development
 
-Use Python 3.12 or newer and Node.js with npm.
+Use Python 3.12 or newer and Node.js 22.13 or newer with npm.
+The local Edge handler tests use Node's built-in TypeScript stripping and mocked service boundaries.
 The commands below are PowerShell examples from the repository root.
 
 ```powershell

@@ -9,7 +9,7 @@ Use non-production Supabase and notification resources for controlled testing un
 
 ## Prerequisites and local setup
 
-Use Python 3.12 or newer, Node.js with npm, and the Supabase CLI only for local or authorized Supabase work.
+Use Python 3.12 or newer, Node.js 22.13 or newer with npm, and the Supabase CLI only for local or authorized Supabase work.
 From the repository root in PowerShell:
 
 ```powershell
@@ -227,6 +227,17 @@ Allow the next authorized successful publish to repair lineage, then verify the 
 
 Missing process configuration intentionally skips notification dispatch.
 Notification transport or provider failure does not roll back published deal data, so inspect the durable delivery state and retry classification separately.
+Enrollment accepts HTTPS on port 443 for `fcm.googleapis.com`, `android.googleapis.com`, `updates.push.services.mozilla.com`, Apple `*.push.apple.com` hosts, and Windows `*.notify.windows.com` hosts.
+Unsupported providers require an explicit source-level trust review before extending the allowed hosts; do not bypass validation to enroll an arbitrary URL.
+Previously persisted invalid endpoints fail their delivery permanently without an outbound request.
+An `endpoint_in_use` response preserves the existing owner; the browser recovers a lost-credentials installation by rotating its local subscription.
+
+### A publication request fails after uploading objects
+
+A failed response does not prove that database registration failed, and another publisher may already be using the same immutable objects.
+The function therefore retains uploaded objects on request failure; retrying the same publication can reuse them safely.
+Uploads that never become registered may remain as orphans.
+Any orphan cleanup must be separately authorized and reconcile all publication references while publication is paused; never delete objects solely because their uploading request failed.
 
 ### The Supabase CLI no longer knows the local project
 
