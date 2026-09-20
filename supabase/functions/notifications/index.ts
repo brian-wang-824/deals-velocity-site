@@ -6,6 +6,7 @@ import {
   classifyPushError,
   DELIVERY_STATUS,
   MAX_PUSH_PAYLOAD_BYTES,
+  MAX_PROCESS_REQUEST_BYTES,
   payloadByteLength,
   readBoundedJsonRequest,
   normalizeThresholds,
@@ -222,7 +223,11 @@ async function sendDelivery(delivery: any): Promise<boolean> {
     ...(classification.retry ? { next_attempt_at: new Date(Date.now() + 5 * 60 * 1000).toISOString() } : {}),
   });
   if (classification.deleteSubscription) {
-    const { error } = await supabase.from("push_subscriptions").delete().eq("id", delivery.subscription_id);
+    const { error } = await supabase.from("push_subscriptions").delete()
+      .eq("id", delivery.subscription_id)
+      .eq("endpoint", delivery.endpoint)
+      .eq("p256dh", delivery.p256dh)
+      .eq("auth", delivery.auth);
     if (error) throw error;
   }
   return false;
@@ -236,18 +241,28 @@ async function loadHeatState(threadIds: string[]) {
 }
 
 async function loadActiveSubscriptions() {
-  const { data, error } = await supabase.from("push_subscriptions")
-    .select("id,thresholds,radar_rules").eq("enabled", true);
-  if (error) throw error;
-  return data || [];
+  const subscriptions = [];
+  let afterId: string | null = null;
+  while (true) {
+    let query = supabase.from("push_subscriptions")
+      .select("id,thresholds,radar_rules").eq("enabled", true).order("id").limit(500);
+    if (afterId !== null) query = query.gt("id", afterId);
+    const { data, error } = await query;
+    if (error) throw error;
+    if (!data?.length) return subscriptions;
+    subscriptions.push(...data);
+    afterId = data[data.length - 1].id;
+  }
 }
 
 async function enqueueDeliveries(deliveries: any[]) {
-  const { error } = await supabase.from("notification_deliveries").upsert(deliveries, {
-    onConflict: "subscription_id,thread_id,velocity_label",
-    ignoreDuplicates: true,
-  });
-  if (error) throw error;
+  for (let start = 0; start < deliveries.length; start += 500) {
+    const { error } = await supabase.from("notification_deliveries").upsert(deliveries.slice(start, start + 500), {
+      onConflict: "subscription_id,thread_id,velocity_label",
+      ignoreDuplicates: true,
+    });
+    if (error) throw error;
+  }
 }
 
 async function advanceHeatState(deals: any[], scrapedAt: string) {
@@ -306,9 +321,25 @@ Deno.serve(async (req) => {
       }
       return await subscribe(req, parsed.value);
     }
-    const body = await req.json();
-    if (path.endsWith("/disable")) return await disable(body);
-    if (path.endsWith("/process")) return await processSnapshot(req, body);
+    if (path.endsWith("/disable")) {
+      const parsed = await readBoundedJsonRequest(req);
+      if (!parsed.ok) return response({ error: "Invalid notification request.", code: parsed.code }, parsed.status);
+      if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+        return response({ error: "Request body must be an object." }, 400);
+      }
+      return await disable(parsed.value);
+    }
+    if (path.endsWith("/process")) {
+      if (req.headers.get("x-scrape-secret") !== Deno.env.get("SCRAPE_DISPATCH_SECRET")) {
+        return response({ error: "Unauthorized." }, 401);
+      }
+      const parsed = await readBoundedJsonRequest(req, MAX_PROCESS_REQUEST_BYTES);
+      if (!parsed.ok) return response({ error: "Invalid notification snapshot.", code: parsed.code }, parsed.status);
+      if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+        return response({ error: "Invalid snapshot." }, 400);
+      }
+      return await processSnapshot(req, parsed.value);
+    }
     return response({ error: "Not found." }, 404);
   } catch (error) {
     console.error(error);

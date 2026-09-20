@@ -41,6 +41,7 @@
   var lastPublicState = null;
   var memoryDisableIntent = null;
   var memoryDisablePreviousToken = "";
+  var memoryProvisionalInstallation = null;
 
   function utf8ByteLength(value) {
     var text = String(value);
@@ -293,7 +294,7 @@
   }
 
   function readProvisionalInstallation() {
-    return readStoredCredentials(PROVISIONAL_STORAGE_KEY);
+    return memoryProvisionalInstallation || readStoredCredentials(PROVISIONAL_STORAGE_KEY);
   }
 
   function writeInstallation(value) {
@@ -336,6 +337,7 @@
   }
 
   function removeInstallationCredentials() {
+    memoryProvisionalInstallation = null;
     [STORAGE_KEY, PROVISIONAL_STORAGE_KEY].forEach(function (key) {
       try { localStorage.removeItem(key); } catch (_error) {}
     });
@@ -603,6 +605,36 @@
     return error.status === 409 && error.code === "endpoint_in_use";
   }
 
+  async function persistInstallation(savedInstallation, subscription) {
+    try {
+      writeInstallation(savedInstallation);
+    } catch (_error) {
+      // A newly issued secret must never be lost while its endpoint remains
+      // active. Retain a revocation intent, including in-memory quota fallback,
+      // before attempting either side of cleanup under the existing lock.
+      var credentialsAreDurable = sameCredentials(readInstallation(), savedInstallation) ||
+        sameCredentials(readStoredCredentials(PROVISIONAL_STORAGE_KEY), savedInstallation);
+      if (!credentialsAreDurable) {
+        var cleanupIntent = beginIntent("disable", [], [{
+          installationId: savedInstallation.installationId,
+          managementSecret: savedInstallation.managementSecret,
+        }], EMPTY_RADAR_RULES, savedInstallation.radarRules);
+        removeInstallationCredentials();
+        var cleanupError = null;
+        try { await subscription.unsubscribe(); } catch (error) { cleanupError = error; }
+        try {
+          await api("/disable", cleanupIntent.cleanupCredentials[0]);
+          cleanupIntent.cleanupCredentials = [];
+        } catch (error) { cleanupError = error; }
+        if (cleanupError) failIntent(cleanupIntent, cleanupError);
+        else completeIntent(cleanupIntent);
+      }
+      throw stableError("Notification settings could not be saved on this device. Free browser storage and retry.", "storage_unavailable");
+    }
+    memoryProvisionalInstallation = null;
+    try { localStorage.removeItem(PROVISIONAL_STORAGE_KEY); } catch (_error) {}
+  }
+
   function sameCredentials(left, right) {
     return Boolean(left && right && left.installationId === right.installationId &&
       left.managementSecret === right.managementSecret);
@@ -624,7 +656,11 @@
   }
 
   async function settleSupersededInstallation(registration, subscription, savedInstallation) {
-    localStorage.setItem(PROVISIONAL_STORAGE_KEY, JSON.stringify(savedInstallation));
+    try {
+      localStorage.setItem(PROVISIONAL_STORAGE_KEY, JSON.stringify(savedInstallation));
+    } catch (_error) {
+      memoryProvisionalInstallation = savedInstallation;
+    }
     var intent = readIntent();
     if (!intent || intent.kind !== "disable") {
       return { installation: readInstallation(), subscription: subscription };
@@ -633,6 +669,7 @@
     addCleanupCredentials(intent, savedInstallation);
     try {
       await api("/disable", savedInstallation);
+      memoryProvisionalInstallation = null;
       localStorage.removeItem(PROVISIONAL_STORAGE_KEY);
     } catch (_error) {
       // The current Disable action will retry the retained credentials under
@@ -812,8 +849,7 @@
       if (!intentTokenIsUnchanged(operationIntent)) {
         return await settleSupersededInstallation(registration, currentSubscription, savedInstallation);
       }
-      writeInstallation(savedInstallation);
-      localStorage.removeItem(PROVISIONAL_STORAGE_KEY);
+      await persistInstallation(savedInstallation, currentSubscription);
       if (operationIntent && intentIsCurrent(operationIntent)) completeIntent(operationIntent);
       publishPublicState();
       return { installation: savedInstallation, subscription: currentSubscription };
@@ -913,8 +949,7 @@
         await settleSupersededInstallation(registration, subscription, savedInstallation);
         return false;
       }
-      writeInstallation(savedInstallation);
-      localStorage.removeItem(PROVISIONAL_STORAGE_KEY);
+      await persistInstallation(savedInstallation, subscription);
       completeIntent(intent);
       return true;
     });

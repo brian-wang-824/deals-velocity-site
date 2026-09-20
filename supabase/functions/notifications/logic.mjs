@@ -2,6 +2,9 @@ export const ALLOWED_THRESHOLDS = ["warming", "hot", "surging", "blazing", "on f
 
 export const MAX_RADAR_ENVELOPE_BYTES = 8 * 1024;
 export const MAX_SUBSCRIBE_REQUEST_BYTES = 32 * 1024;
+// The Python dispatcher ASCII-escapes Unicode, which can triple a valid
+// 2 MiB UTF-8 publication snapshot on the wire.
+export const MAX_PROCESS_REQUEST_BYTES = 6 * 1024 * 1024;
 export const MAX_PUSH_PAYLOAD_BYTES = 3500;
 
 // A public enrollment endpoint must not become an arbitrary outbound HTTP
@@ -370,14 +373,32 @@ export async function readBoundedJsonRequest(request, maximumBytes = MAX_SUBSCRI
   if (contentLength !== null && /^\d+$/.test(contentLength) && Number(contentLength) > maximumBytes) {
     return { ok: false, status: 413, code: "request_too_large" };
   }
-  const bytes = new Uint8Array(await request.arrayBuffer());
-  if (bytes.byteLength > maximumBytes) {
-    return { ok: false, status: 413, code: "request_too_large" };
-  }
+  if (!request.body) return { ok: false, status: 400, code: "invalid_json" };
+  const reader = request.body.getReader();
+  const chunks = [];
+  let length = 0;
   try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > maximumBytes) {
+        await reader.cancel();
+        return { ok: false, status: 413, code: "request_too_large" };
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
     return { ok: true, value: JSON.parse(new TextDecoder().decode(bytes)) };
   } catch (_error) {
     return { ok: false, status: 400, code: "invalid_json" };
+  } finally {
+    reader.releaseLock();
   }
 }
 
