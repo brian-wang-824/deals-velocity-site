@@ -129,4 +129,3 @@ test("BUG-004 reject non-provider endpoints before storage or outbound delivery"
   assert.equal(app.sent.length, 0, "previously persisted unsafe endpoints never reach the transport");
   assert.equal(delivery.status, "failed_permanent");
 });
-

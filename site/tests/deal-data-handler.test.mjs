@@ -163,4 +163,3 @@ test("publication and an identical retry remain successful", async () => {
   assert.equal(app.objects.size, 2);
   assert.equal((await app.getState()).status, 200);
 });
-
