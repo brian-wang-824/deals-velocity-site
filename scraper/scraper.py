@@ -205,8 +205,10 @@ def _deal_url(href: Optional[str]) -> str:
         else:
             labels = [
                 label[4:].encode("ascii").decode("punycode") if label.lower().startswith("xn--") else label
-                for label in hostname.split(".")
+                for label in re.split(r"[.\u3002\uff0e\uff61]", hostname)
             ]
+            if any(label and unicodedata.category(label[0]).startswith("M") for label in labels):
+                return BASE_URL
             unicode_hostname = ".".join(labels)
             if any(unicodedata.category(character).startswith("C") for character in unicode_hostname):
                 return BASE_URL

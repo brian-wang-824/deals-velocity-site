@@ -48,6 +48,9 @@ class TestParseDeals(unittest.TestCase):
             "https://999.999.999.999/deal",
             "https://example.123/deal",
             "https://xn--/deal",
+            "https://\u0301.example/deal",
+            "https://xn--lsa.example/deal",
+            "https://shop\u3002\u0301.example/deal",
             "https://bad\u200dhost.example/deal",
         ):
             with self.subTest(href=href):
@@ -86,6 +89,9 @@ class TestParseDeals(unittest.TestCase):
             "https://example.test:99999/deal",
             "https://%zz/deal",
             "https://[v1.example]/deal",
+            "https://\u0301.example/deal",
+            "https://xn--lsa.example/deal",
+            "https://shop\u3002\u0301.example/deal",
             "https://b\u00fccher.example/deal",
             "https://fa\u00df.example/deal",
             "https://xn--fa-hia.example/deal",
