@@ -1569,7 +1569,26 @@ async function testInvalidRemoteRuleNeverStartsAnIntent() {
   assert.equal(harness.storage.has("deal-alert-notification-intent-v1"), false);
 }
 
+async function testOrphanedEndpointConflictReenrolls() {
+  const harness = createHarness({
+    async fetch(call, number) {
+      if (number === 1) return response(409, { code: "endpoint_in_use", error: "Endpoint already registered." });
+      return response(200, { installationId: "issued-id", managementSecret: "issued-secret" });
+    },
+  });
+  await flush();
+  harness.input("hot").checked = true;
+  await harness.elements["notification-enable"].emit("click");
+  await flush();
+  assert.equal(harness.counters.unsubscribe, 1);
+  assert.equal(harness.counters.subscribe, 1);
+  assert.equal(harness.calls.length, 2);
+  assert.notEqual(harness.calls[0].body.subscription.endpoint, harness.calls[1].body.subscription.endpoint);
+  assert.equal(harness.window.DealNotifications.getPublicState().enrolled, true);
+}
+
 (async function run() {
+  await runTest("BUG-003 orphaned endpoint conflict recovery", testOrphanedEndpointConflictReenrolls);
   await runTest("stale installation recovery", testStaleInstallationRecovers);
   await runTest("local Disable cleanup", testDisableAlwaysCleansUpLocally);
   await runTest("generic auth error", testGenericAuthErrorDoesNotReplaceSubscription);

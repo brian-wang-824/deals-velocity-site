@@ -599,6 +599,10 @@
       (error.status === 401 && error.message === "Invalid installation credentials.");
   }
 
+  function isEndpointConflictError(error) {
+    return error.status === 409 && error.code === "endpoint_in_use";
+  }
+
   function sameCredentials(left, right) {
     return Boolean(left && right && left.installationId === right.installationId &&
       left.managementSecret === right.managementSecret);
@@ -767,7 +771,7 @@
           radarRules: radarRules,
         });
       } catch (error) {
-        if (!isStaleInstallationError(error)) throw error;
+        if (!isStaleInstallationError(error) && !(!currentInstallation && isEndpointConflictError(error))) throw error;
         if (userActionInProgress || !reconciliationIsCurrent(generation) ||
             !intentTokenIsUnchanged(operationIntent)) {
           return { installation: readInstallation(), subscription: currentSubscription };
@@ -878,7 +882,8 @@
         // A deleted endpoint can leave valid-looking browser credentials. Keep
         // the existing one-writer recovery path and enroll only after the server
         // proves those credentials stale.
-        if (!installation || !isStaleInstallationError(error)) throw error;
+        if (!(installation && isStaleInstallationError(error)) &&
+            !(!installation && isEndpointConflictError(error))) throw error;
         if (!intentIsCurrent(intent)) return false;
         subscription = await replaceSubscription(registration, subscription);
         if (!intentIsCurrent(intent)) return false;
