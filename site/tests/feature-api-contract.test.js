@@ -203,6 +203,7 @@ function createBrowserApp(responses) {
   };
   const context = {
     AbortController,
+    URL,
     console: {
       error(...args) {
         errors.push(args);

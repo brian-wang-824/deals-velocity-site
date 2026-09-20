@@ -350,8 +350,36 @@ class FakeElement {
 
   set textContent(value) {
     this._textContent = String(value);
+    if (this.ownerDocument.activeElement !== this && this.contains(this.ownerDocument.activeElement)) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
     this.children.forEach((child) => { child.parentNode = null; });
     this.children = [];
+  }
+
+  get hidden() { return this._hidden; }
+
+  set hidden(value) {
+    this._hidden = Boolean(value);
+    if (this._hidden && this.contains(this.ownerDocument.activeElement)) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
+
+  contains(candidate) {
+    return candidate === this || this.children.some((child) => child.contains(candidate));
+  }
+
+  focus() {
+    let candidate = this;
+    while (candidate) {
+      if (candidate.hidden) return;
+      if (candidate === this.ownerDocument.body) {
+        this.ownerDocument.activeElement = this;
+        return;
+      }
+      candidate = candidate.parentNode;
+    }
   }
 
   appendChild(child) {
@@ -413,6 +441,10 @@ class FakeDocument {
     this.dealsList = new FakeElement("div", this);
     this.dealsList.id = "deals-list";
     this.main.appendChild(this.dealsList);
+    this.resultsMeta = new FakeElement("div", this);
+    this.resultsMeta.id = "results-meta";
+    this.resultsMeta.setAttribute("tabindex", "-1");
+    this.body.appendChild(this.resultsMeta);
     this.body.appendChild(this.main);
     this.activeElement = this.dealsList;
   }
@@ -639,6 +671,85 @@ async function testControllerVisibilityViewsAndDismissal() {
   assert.strictEqual(section.hidden, true);
   assert.strictEqual(controller.getBriefing(), null);
   assert.strictEqual(app.clearCalls.at(-1), "since-away", "dismissal clears the feature-owned grid view first");
+}
+
+async function testBriefingFocusSurvivesHiddenAndReplacedControls() {
+  const fixtures = fixtureSnapshots();
+  const documentObject = new FakeDocument("visible");
+  const app = createFakeApp(fixtures.initial);
+  const controller = createSinceAwayController({
+    app,
+    document: documentObject,
+    storage: createMemoryStorage(compactSnapshot(fixtures.baseline, NOW_MS - HOUR_MS)),
+    now: () => NOW_MS,
+  });
+  await controller.whenIdle();
+  const section = controller.view.element;
+  const heading = findByClass(section, "since-away-heading");
+  const initialBriefing = controller.getBriefing();
+  function assertFocused(expected, message) {
+    assert.ok(documentObject.activeElement === expected, message);
+  }
+  const newButton = findByAttribute(section, "data-category", "new");
+  newButton.focus();
+  newButton.emit("click");
+  const clearButton = findByClass(section, "since-away-clear");
+  clearButton.focus();
+  clearButton.emit("click");
+  assertFocused(heading,
+    "clearing the view moves focus off the hidden Clear view control");
+  assert.strictEqual(heading.getAttribute("tabindex"), "-1");
+  assert.strictEqual(clearButton.hidden, true);
+
+  newButton.focus();
+  documentObject.setVisibility("hidden");
+  app.emitSnapshot(fixtures.hiddenLatest);
+  documentObject.setVisibility("visible");
+  await controller.whenIdle();
+  assertFocused(findByAttribute(section, "data-category", "new"),
+    "a returning user keeps focus on the replacement of their focused category");
+  assert.notStrictEqual(documentObject.activeElement, newButton);
+
+  const noNewDeals = { ...initialBriefing, newIds: [] };
+  controller.view.render(noNewDeals, null);
+  assertFocused(heading,
+    "a category that disappears moves focus to the stable briefing heading");
+
+  const mover = findByClass(section, "since-away-mover-title");
+  mover.focus();
+  controller.view.render(initialBriefing, null);
+  assertFocused(findByClass(section, "since-away-mover-title"),
+    "a replacement mover link keeps focus by thread ID");
+  assert.notStrictEqual(documentObject.activeElement, mover);
+  controller.view.render({ ...initialBriefing, movers: [] }, null);
+  assertFocused(heading,
+    "a removed mover link moves focus to the stable briefing heading");
+
+  const dismissButton = findByClass(section, "since-away-dismiss");
+  dismissButton.focus();
+  dismissButton.emit("click");
+  assertFocused(documentObject.resultsMeta,
+    "dismissing the briefing returns keyboard users to the results summary");
+  assert.strictEqual(section.hidden, true);
+
+  controller.view.render(initialBriefing, null);
+  findByAttribute(section, "data-category", "new").focus();
+  controller.view.render(null, null);
+  assertFocused(documentObject.resultsMeta,
+    "an empty replacement moves focus out before removing the briefing");
+
+  controller.view.render(initialBriefing, null);
+  documentObject.dealsList.focus();
+  controller.view.render(initialBriefing, null);
+  controller.view.hide();
+  assertFocused(documentObject.dealsList,
+    "briefing updates never steal focus from outside the feature");
+
+  controller.view.render(initialBriefing, null);
+  dismissButton.focus();
+  controller.disable();
+  assertFocused(documentObject.resultsMeta,
+    "storage failure and disable paths also preserve a usable keyboard position");
 }
 
 async function testExtremeGainDisplayStaysExact() {
@@ -1242,6 +1353,7 @@ async function main() {
   testExactSerializedByteBoundary();
   testTruthfulSummaryCopy();
   await testControllerVisibilityViewsAndDismissal();
+  await testBriefingFocusSurvivesHiddenAndReplacedControls();
   await testExtremeGainDisplayStaysExact();
   await testHiddenFirstUseAndFailureIsolation();
   await testSuspendedPollingCatchUpAfterVisibilityReturn();
