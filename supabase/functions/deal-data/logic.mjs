@@ -97,6 +97,7 @@ function validateDeal(deal, index) {
   for (const field of ["title", "url", "store"]) {
     assert(typeof deal[field] === "string", `snapshot.deals[${index}].${field} must be a string.`);
   }
+  assert(isHttpUrl(deal.url), `snapshot.deals[${index}].url must be an absolute HTTP(S) URL.`);
   for (const field of [
     "price",
     "original_price",
@@ -139,7 +140,20 @@ function validateDeal(deal, index) {
 }
 
 export function isIsoUtc(value) {
-  return typeof value === "string" && ISO_UTC_PATTERN.test(value) && Number.isFinite(Date.parse(value));
+  if (typeof value !== "string" || !ISO_UTC_PATTERN.test(value) || value.startsWith("0000-")) return false;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp)
+    && new Date(timestamp).toISOString().slice(0, 19) === value.slice(0, 19);
+}
+
+function isHttpUrl(value) {
+  if (typeof value !== "string" || /[\u0000-\u0020\u007f]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || url.protocol === "http:") && Boolean(url.hostname);
+  } catch (_error) {
+    return false;
+  }
 }
 
 export function validateCompactState(state, expectedSnapshot) {

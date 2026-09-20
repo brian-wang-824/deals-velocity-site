@@ -49,6 +49,9 @@ Retention keeps the newest 48 publications and deletes at most three expired pub
 Failed publication requests retain immutable uploads because a lost response or concurrent request may already have registered them.
 Unregistered objects can be reused by a retry and otherwise require separate, coordinated reconciliation.
 The producer, Edge validator, and browser independently validate their boundary instead of trusting another runtime.
+UTC timestamps must represent real calendar dates in years 0001 through 9999; JavaScript date normalization must not admit a state that Python cannot read.
+Deal links must be absolute HTTP(S) URLs without embedded control characters or spaces.
+The parser resolves valid relative links and falls back to the frontpage for unsafe or malformed source links, while preserving valid Unicode destinations.
 
 ## Browser core and feature seam
 
@@ -118,6 +121,7 @@ A baseline more than 72 hours old is silently reseeded, while a baseline exactly
 The briefing reports new, heated-up, cooled, and left-frontpage counts plus at most three positive vote movers.
 New, heated, and cooled categories may own the shared grid view, while left-frontpage remains count-only because those deals are absent.
 Missing, blocked, corrupt, or over-quota IndexedDB disables only this feature, and there is intentionally no `localStorage` fallback.
+Briefing updates preserve focus on surviving controls; clearing its view moves focus to the heading, and dismissing it moves focus to the results summary.
 
 ### Notifications
 
@@ -125,15 +129,18 @@ Notification installations are anonymous per-device records with a private manag
 New enrollment cannot replace an existing endpoint's installation credentials; a browser that lost its credentials must rotate its local push endpoint before enrolling again.
 Push transport accepts HTTPS endpoints only from the supported Google, Mozilla, Apple, and Windows provider hosts, with bounded, structurally valid encryption keys.
 The frozen `window.DealNotifications` adapter exposes only sanitized public state, state subscription, and Keep Tabs rule saving, never raw installation credentials or provider errors.
-The notification function accepts a maximum 32 KiB subscribe request and an 8 KiB remote Keep Tabs envelope.
+The notification function streams subscribe and disable bodies with a 32 KiB limit and accepts an 8 KiB remote Keep Tabs envelope.
+Snapshot processing authenticates before reading its body and allows 6 MiB because the Python dispatcher's ASCII escaping can triple a valid 2 MiB UTF-8 snapshot.
+Recipient loading pages by stable subscription row ID and enqueues deliveries in batches of at most 500 before advancing heat state.
 Web Push payloads are bounded to 3,500 UTF-8 bytes, use high urgency, and request a 24-hour TTL.
 The durable outbox distinguishes pending, processing, accepted, delivered legacy, transient failure, and permanent failure states.
 Normal processing claims at most 100 rows, the database function caps a claim at 500, and a processing lease becomes reclaimable after 15 minutes.
-Transient failures are scheduled five minutes later, endpoint `404` or `410` permanently fails delivery and removes the stale subscription, and provider `413` permanently fails only that delivery.
+Transient failures are scheduled five minutes later, endpoint `404` or `410` permanently fails delivery and removes the subscription only if its endpoint and encryption keys still match the claimed delivery, and provider `413` permanently fails only that delivery.
 An accepted push-service response is not proof that the device displayed the notification.
 Existing broad threshold alerts and targeted Keep Tabs alerts share the same installation and outbox without adding a per-rule query.
 Notification request deadlines include response-body reading.
 Turning off Deal Bell still unsubscribes locally when browser storage is full or blocked; remote cleanup credentials remain private in that window's memory until storage becomes writable or cleanup succeeds.
+If a new enrollment cannot persist its management credentials, the browser retains cleanup intent and attempts both local unsubscribe and remote revocation instead of leaving an unmanaged active endpoint.
 If storage and remote cleanup both remain unavailable, closing that window loses the in-memory cleanup retry.
 
 ## Trust and privacy boundaries

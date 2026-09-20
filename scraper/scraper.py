@@ -18,10 +18,12 @@ Performance notes (see project audit for full context):
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from ipaddress import IPv4Address, IPv6Address
 from typing import Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -184,6 +186,44 @@ def _scraped_at_fallback(scraped_at: datetime) -> datetime:
     return scraped_at.replace(tzinfo=None, second=0, microsecond=0)
 
 
+def _deal_url(href: Optional[str]) -> str:
+    if not href or re.search(r"[\x00-\x20\x7f\\]", href):
+        return BASE_URL
+    try:
+        url = urljoin(BASE_URL, href)
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            return BASE_URL
+        # urllib accepts malformed authorities that the Edge/browser URL parser
+        # rejects. Keep one malformed source link from blocking the publication.
+        parsed.port  # Raises for a nonnumeric or out-of-range port.
+        hostname = parsed.hostname
+        if parsed.netloc.rsplit("@", 1)[-1].startswith("["):
+            if "%" in hostname:
+                return BASE_URL
+            IPv6Address(hostname)
+        else:
+            labels = [
+                label[4:].encode("ascii").decode("punycode") if label.lower().startswith("xn--") else label
+                for label in re.split(r"[.\u3002\uff0e\uff61]", hostname)
+            ]
+            if any(label and unicodedata.category(label[0]).startswith("M") for label in labels):
+                return BASE_URL
+            unicode_hostname = ".".join(labels)
+            if any(unicodedata.category(character).startswith("C") for character in unicode_hostname):
+                return BASE_URL
+            ascii_hostname = unicode_hostname.encode("idna").decode("ascii")
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", ascii_hostname):
+                return BASE_URL
+            final_label = ascii_hostname.rstrip(".").rsplit(".", 1)[-1]
+            if re.fullmatch(r"(?:[0-9]+|0[xX][0-9a-fA-F]*)", final_label):
+                IPv4Address(ascii_hostname.rstrip("."))
+        # Validate without rewriting: stdlib IDNA would change faß to fass.
+        return url
+    except (ValueError, UnicodeError):
+        return BASE_URL
+
+
 def parse_deals(html: str, scraped_at: Optional[datetime] = None) -> list[Deal]:
     """Parse unique deals in source order, keeping the first card per thread."""
     scraped_at = scraped_at or datetime.now(timezone.utc)
@@ -202,7 +242,7 @@ def parse_deals(html: str, scraped_at: Optional[datetime] = None) -> list[Deal]:
         title_el = card.select_one("a.dealCard__title")
         title = title_el.get_text(strip=True) if title_el else "Untitled deal"
         href = title_el.get("href") if title_el else None
-        url = urljoin(BASE_URL, href) if href else BASE_URL
+        url = _deal_url(href)
 
         store_el = card.select_one(".dealCard__storeLink")
         store = store_el.get_text(strip=True) if store_el else ""

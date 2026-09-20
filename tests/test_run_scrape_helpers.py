@@ -1,5 +1,8 @@
 """Tests for the compact, versioned scraper state contract."""
 
+import json
+import shutil
+import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -25,6 +28,34 @@ def _timestamp(index):
 
 
 class TestCompactState(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the Edge boundary check")
+    def test_edge_and_python_agree_on_calendar_dates(self):
+        timestamps = [
+            "2026-02-29T12:00:00Z", "2026-02-30T12:00:00Z",
+            "2026-04-31T12:00:00Z", "2026-07-18T24:00:00Z",
+            "0000-01-01T00:00:00Z", "0001-01-01T00:00:00Z",
+            "2024-02-29T12:00:00.123456789Z", "2026-09-20T12:00:00Z",
+        ]
+        result = subprocess.run(
+            [shutil.which("node"), "--input-type=module", "-e",
+             "import { isIsoUtc } from './supabase/functions/deal-data/logic.mjs';"
+             "let input = ''; for await (const chunk of process.stdin) input += chunk;"
+             "console.log(JSON.stringify(JSON.parse(input).map(isIsoUtc)));"],
+            input=json.dumps(timestamps), capture_output=True, text=True,
+            cwd=REPO_ROOT, timeout=30, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for timestamp, edge_accepts in zip(timestamps, json.loads(result.stdout), strict=True):
+            with self.subTest(timestamp=timestamp):
+                state = {"schema_version": 1, "snapshots": [{"scraped_at": timestamp, "votes": {}}]}
+                try:
+                    validate_compact_state(state)
+                except ValueError:
+                    python_accepts = False
+                else:
+                    python_accepts = True
+                self.assertEqual(edge_accepts, python_accepts)
+
     def test_max_snapshots_matches_eight_hour_window(self):
         self.assertEqual(MAX_SNAPSHOTS, 48)
 

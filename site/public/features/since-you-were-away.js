@@ -494,6 +494,7 @@
     var headingGroup = createElement(documentObject, "div", "since-away-heading-group");
     var heading = createElement(documentObject, "h2", "since-away-heading", "Since You Were Away");
     heading.id = "since-away-heading";
+    heading.setAttribute("tabindex", "-1");
     var scope = createElement(documentObject, "p", "since-away-scope", "Compared with the last count you saw");
     headingGroup.appendChild(heading);
     headingGroup.appendChild(scope);
@@ -526,8 +527,12 @@
     dealsList.parentNode.insertBefore(section, dealsList);
 
     var categoryButtons = Object.create(null);
+    var moverLinks = Object.create(null);
     var activeCategory = null;
     function updateActive(nextActiveCategory) {
+      if (nextActiveCategory === null && documentObject.activeElement === clearButton && !section.hidden) {
+        heading.focus();
+      }
       activeCategory = nextActiveCategory;
       Object.keys(categoryButtons).forEach(function updateButton(category) {
         var button = categoryButtons[category];
@@ -549,14 +554,22 @@
       counts.appendChild(button);
     }
     function render(briefing, nextActiveCategory) {
+      if (!briefing || !briefing.meaningful) {
+        hide();
+        counts.textContent = "";
+        movers.textContent = "";
+        categoryButtons = Object.create(null);
+        moverLinks = Object.create(null);
+        return;
+      }
+      var focused = documentObject.activeElement;
+      var replacingFocusedControl = counts.contains(focused) || movers.contains(focused);
+      var focusedCategory = replacingFocusedControl ? focused.getAttribute("data-category") : null;
+      var focusedThread = replacingFocusedControl ? focused.getAttribute("data-mover-thread-id") : null;
       counts.textContent = "";
       movers.textContent = "";
       categoryButtons = Object.create(null);
-      if (!briefing || !briefing.meaningful) {
-        section.hidden = true;
-        updateActive(null);
-        return;
-      }
+      moverLinks = Object.create(null);
       summary.textContent = summaryText(briefing);
       addCategoryButton("new", "New", briefing.newIds.length);
       addCategoryButton("heated", "Heated up", briefing.heatedIds.length);
@@ -584,6 +597,8 @@
             title.href = mover.url;
             title.target = "_blank";
             title.rel = "noopener";
+            title.setAttribute("data-mover-thread-id", mover.threadId);
+            moverLinks[mover.threadId] = title;
           }
           item.appendChild(title);
           item.appendChild(createElement(documentObject, "strong", "since-away-mover-gain", "+" + mover.gain + " votes"));
@@ -594,8 +609,16 @@
       }
       section.hidden = false;
       updateActive(nextActiveCategory);
+      if (replacingFocusedControl) {
+        var replacement = focusedCategory ? categoryButtons[focusedCategory] : moverLinks[focusedThread];
+        (replacement || heading).focus();
+      }
     }
     function hide() {
+      if (section.contains(documentObject.activeElement)) {
+        var destination = documentObject.getElementById("results-meta") || dealsList;
+        destination.focus();
+      }
       section.hidden = true;
       updateActive(null);
     }

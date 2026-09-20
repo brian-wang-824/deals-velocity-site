@@ -804,10 +804,27 @@ function isNullableFiniteNumber(value) {
   return value === null || (typeof value === "number" && Number.isFinite(value));
 }
 
+function isValidUtcTimestamp(value) {
+  if (typeof value !== "string" || !ISO_UTC_PATTERN.test(value) || value.slice(0, 4) === "0000") return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 19) === value.slice(0, 19);
+}
+
+function isHttpUrl(value) {
+  if (typeof value !== "string" || /[\u0000-\u0020\u007f]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || url.protocol === "http:") && Boolean(url.hostname);
+  } catch (_error) {
+    return false;
+  }
+}
+
 function isValidPublishedDeal(deal) {
   if (!isRecord(deal) || !hasPublishedDealFields(deal)) return false;
   if (typeof deal.thread_id !== "string" || !deal.thread_id || deal.thread_id.length > 128) return false;
   if (!["title", "url", "store"].every((field) => typeof deal[field] === "string")) return false;
+  if (!isHttpUrl(deal.url)) return false;
   if (![
     "price",
     "original_price",
@@ -816,11 +833,7 @@ function isValidPublishedDeal(deal) {
     "found_by",
     "image_url",
   ].every((field) => isNullableString(deal[field]))) return false;
-  if (deal.posted_time !== null && !(
-    typeof deal.posted_time === "string" &&
-    ISO_UTC_PATTERN.test(deal.posted_time) &&
-    Number.isFinite(Date.parse(deal.posted_time))
-  )) return false;
+  if (deal.posted_time !== null && !isValidUtcTimestamp(deal.posted_time)) return false;
   if (!Number.isSafeInteger(deal.votes)) return false;
   if (!Number.isSafeInteger(deal.comments) || deal.comments < 0) return false;
   if (!Number.isSafeInteger(deal.views) || deal.views < 0) return false;
@@ -847,7 +860,7 @@ function normalizeSnapshot(value, publication) {
   const snapshotTime = Date.parse(snapshotScrapedAt);
   const publicationTime = Date.parse(publication.scrapedAt);
   if (
-    !snapshotScrapedAt ||
+    !isValidUtcTimestamp(snapshotScrapedAt) ||
     Number.isNaN(snapshotTime) ||
     snapshotTime !== publicationTime ||
     value.count !== value.deals.length ||

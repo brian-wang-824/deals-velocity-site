@@ -323,25 +323,31 @@ async function testSnapshotTimeoutPreservesLastSnapshot() {
 }
 
 async function testMalformedRefreshPreservesLastSnapshot() {
-  const firstTime = "2026-07-18T19:30:00Z";
-  const secondTime = "2026-07-18T19:40:00Z";
-  const requests = queueFetch([
-    jsonResponse(publication(VERSION_ONE, snapshotPath(VERSION_ONE), firstTime, 1)),
-    jsonResponse({ scraped_at: firstTime, deals: [publishedDeal()], count: 1 }),
-    jsonResponse(publication(VERSION_TWO, snapshotPath(VERSION_TWO), secondTime, 1)),
-    jsonResponse({ scraped_at: secondTime, deals: [null], count: 1 }),
-  ]);
-  const applied = [];
-  const loader = createPublishedDealsLoader({
-    config,
-    fetchImpl: requests.fetchImpl,
-    onSnapshot: (snapshot) => applied.push(snapshot),
-  });
+  for (const malformedDeal of [
+    null,
+    publishedDeal({ url: "javascript:alert(1)" }),
+    publishedDeal({ posted_time: "2026-02-30T12:00:00Z" }),
+  ]) {
+    const firstTime = "2026-07-18T19:30:00Z";
+    const secondTime = "2026-07-18T19:40:00Z";
+    const requests = queueFetch([
+      jsonResponse(publication(VERSION_ONE, snapshotPath(VERSION_ONE), firstTime, 1)),
+      jsonResponse({ scraped_at: firstTime, deals: [publishedDeal()], count: 1 }),
+      jsonResponse(publication(VERSION_TWO, snapshotPath(VERSION_TWO), secondTime, 1)),
+      jsonResponse({ scraped_at: secondTime, deals: [malformedDeal], count: 1 }),
+    ]);
+    const applied = [];
+    const loader = createPublishedDealsLoader({
+      config,
+      fetchImpl: requests.fetchImpl,
+      onSnapshot: (snapshot) => applied.push(snapshot),
+    });
 
-  await loader.load();
-  await assert.rejects(loader.load(), /invalid deal/);
-  assert.strictEqual(loader.getCurrentVersion(), VERSION_ONE);
-  assert.strictEqual(applied.length, 1, "a malformed refresh must retain the last valid snapshot");
+    await loader.load();
+    await assert.rejects(loader.load(), /invalid deal/);
+    assert.strictEqual(loader.getCurrentVersion(), VERSION_ONE);
+    assert.strictEqual(applied.length, 1, "a malformed refresh must retain the last valid snapshot");
+  }
 }
 
 function browserElement(id, initialValue, focusState) {
@@ -518,6 +524,7 @@ function createBrowserApp(browserResponses, options = {}) {
   elements["deals-list"].innerHTML = '<p class="ticket-state" role="status">Counting the latest tickets...</p>';
   const context = {
     AbortController,
+    URL,
     console: { error: () => {} },
     Date: options.Date || Date,
     document,
@@ -939,7 +946,22 @@ function testValidationHelpers() {
   );
   const missingTitle = publishedDeal();
   delete missingTitle.title;
-  for (const invalidDeal of [null, "not-an-object", missingTitle, publishedDeal({ votes: "10" })]) {
+  for (const invalidDeal of [
+    null, "not-an-object", missingTitle, publishedDeal({ votes: "10" }),
+    publishedDeal({ url: "javascript:alert(1)" }),
+    publishedDeal({ url: "java\nscript:alert(1)" }),
+    publishedDeal({ url: "data:text/html,unsafe" }),
+    publishedDeal({ url: "https://" }),
+    publishedDeal({ url: "https://example.test:not-a-port/deal" }),
+    publishedDeal({ url: "https://example.test:99999/deal" }),
+    publishedDeal({ url: "https://%zz/deal" }),
+    publishedDeal({ url: "https://example.test/raw space" }),
+    publishedDeal({ posted_time: "2026-02-30T12:00:00Z" }),
+    publishedDeal({ posted_time: "2026-02-29T12:00:00Z" }),
+    publishedDeal({ posted_time: "2026-04-31T12:00:00Z" }),
+    publishedDeal({ posted_time: "2026-07-18T24:00:00Z" }),
+    publishedDeal({ posted_time: "0000-01-01T00:00:00Z" }),
+  ]) {
     assert.throws(
       () => normalizeSnapshot(
         { scraped_at: "2026-07-18T18:00:00Z", deals: [invalidDeal], count: 1 },
@@ -948,6 +970,27 @@ function testValidationHelpers() {
       /invalid deal/,
     );
   }
+  for (const postedTime of ["2024-02-29T12:00:00Z", "2026-07-18T12:00:00.123456789Z"]) {
+    assert.doesNotThrow(() => normalizeSnapshot(
+      { scraped_at: "2026-07-18T18:00:00Z", deals: [publishedDeal({ posted_time: postedTime })], count: 1 },
+      validPublication,
+    ));
+  }
+  for (const url of [
+    "https://slickdeals.net/f/example", "http://example.test/deal",
+    "https://example.test:8443/deal", "https://example.test/encoded%20space",
+    "https://b\u00fccher.example/deal", "https://fa\u00df.example/deal",
+    "https://xn--fa-hia.example/deal", "https://[2001:db8::1]/deal",
+  ]) {
+    assert.doesNotThrow(() => normalizeSnapshot(
+      { scraped_at: "2026-07-18T18:00:00Z", deals: [publishedDeal({ url })], count: 1 },
+      validPublication,
+    ), url);
+  }
+  assert.throws(() => normalizeSnapshot(
+    { scraped_at: "2026-02-30T12:00:00Z", deals: [validDeal], count: 1 },
+    { scrapedAt: "2026-03-02T12:00:00Z", dealCount: 1 },
+  ), /does not match/);
   assert.throws(
     () => normalizeSnapshot(
       { scraped_at: "2026-07-18T18:01:00Z", deals: [], count: 0 },

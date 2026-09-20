@@ -150,6 +150,9 @@ Use this order for a new environment or a coordinated full-stack update:
 For a narrower change, deploy consumers and validators before any producer or browser that depends on the new contract.
 Migrations and Edge Functions should remain backward-compatible across the rollout window.
 Do not deploy a frontend that emits or expects a contract the active Edge Functions cannot accept or serve.
+When tightening URL or calendar validation, an existing malformed snapshot may no longer load in the updated browser.
+During an authorized rollout, publish and verify a valid replacement using the corrected parser before releasing the stricter browser validator.
+The deal-data state endpoint skips invalid calendar state and can recover from an older valid retained publication.
 
 The command forms for an authorized Supabase deployment are:
 
@@ -231,6 +234,11 @@ Enrollment accepts HTTPS on port 443 for `fcm.googleapis.com`, `android.googleap
 Unsupported providers require an explicit source-level trust review before extending the allowed hosts; do not bypass validation to enroll an arbitrary URL.
 Previously persisted invalid endpoints fail their delivery permanently without an outbound request.
 An `endpoint_in_use` response preserves the existing owner; the browser recovers a lost-credentials installation by rotating its local subscription.
+An expired delivery cannot delete an installation whose endpoint or encryption keys have since rotated.
+If enrollment reports unavailable browser storage, free storage and retry; the browser attempts to revoke the enrollment and retains failed cleanup privately in the open window.
+Subscribe and disable reject bodies larger than 32 KiB while streaming; authenticated processing allows 6 MiB to accommodate the dispatcher's Unicode escaping.
+Recipient pagination and 500-row enqueue batches prevent REST row limits from omitting later installations.
+If a recipient page or enqueue batch fails, heat does not advance, and retrying the snapshot reuses already queued deliveries without duplicating them.
 
 ### A publication request fails after uploading objects
 

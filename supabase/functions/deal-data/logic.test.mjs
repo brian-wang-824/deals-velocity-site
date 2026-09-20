@@ -76,6 +76,39 @@ function validBodyWithMomentum() {
 assert.equal(isIsoUtc("2026-07-18T12:13:16.858412Z"), true);
 assert.equal(isIsoUtc("2026-07-18T12:13:16+00:00"), false);
 assert.equal(isIsoUtc("not-a-date"), false);
+for (const value of [
+  "2026-02-29T12:00:00Z",
+  "2026-02-30T12:00:00Z",
+  "2026-04-31T12:00:00Z",
+  "2026-07-18T24:00:00Z",
+  "0000-01-01T00:00:00Z",
+]) {
+  assert.equal(isIsoUtc(value), false, `reject normalized or Python-incompatible date ${value}`);
+  const invalidHistory = validBody().state;
+  invalidHistory.snapshots[0].scraped_at = value;
+  assert.throws(() => validateCompactState(invalidHistory), PublicationValidationError);
+}
+assert.equal(isIsoUtc("2024-02-29T12:00:00.123456789Z"), true);
+assert.equal(isIsoUtc("0001-01-01T00:00:00Z"), true);
+
+for (const url of [
+  "javascript:alert(1)",
+  "data:text/html,test",
+  "java\nscript:alert(1)",
+  "https://example.test/\npath",
+  "https://example.test/raw space",
+  "https://",
+  "/f/123",
+]) {
+  const unsafeUrl = validBody();
+  unsafeUrl.snapshot.deals[0].url = url;
+  assert.throws(() => validatePublicationBody(unsafeUrl), PublicationValidationError, `reject ${url}`);
+}
+for (const url of ["https://slickdeals.net/f/123", "http://example.test/f/123"]) {
+  const safeUrl = validBody();
+  safeUrl.snapshot.deals[0].url = url;
+  assert.equal(validatePublicationBody(safeUrl).snapshot.deals[0].url, url);
+}
 
 const validated = validatePublicationBody(validBody());
 assert.equal(validated.parentVersion, null);

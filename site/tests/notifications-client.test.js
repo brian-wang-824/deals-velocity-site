@@ -1569,6 +1569,55 @@ async function testInvalidRemoteRuleNeverStartsAnIntent() {
   assert.equal(harness.storage.has("deal-alert-notification-intent-v1"), false);
 }
 
+async function testEnrollmentStorageFailureCompensates() {
+  const harness = createHarness({
+    hasSubscription: false,
+    storageWrite(key) {
+      if (key === "deal-alert-installation-v1") throw new Error("Quota exceeded");
+    },
+  });
+  await flush();
+  harness.input("hot").checked = true;
+  await harness.elements["notification-enable"].emit("click");
+  await flush();
+  assert.equal(harness.currentSubscription(), null, "failed enrollment persistence unsubscribes the issued endpoint");
+  assert.equal(harness.calls.filter((call) => call.url.endsWith("/disable")).length, 1);
+  assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
+  assert.equal(harness.window.DealNotifications.getPublicState().enrolled, false);
+}
+
+async function testEnrollmentStorageFailureRetainsCleanup() {
+  let writable = true;
+  let remoteAvailable = false;
+  const harness = createHarness({
+    hasSubscription: false,
+    storageWrite() { if (!writable) throw new Error("Quota exceeded"); },
+    async fetch(call) {
+      if (call.url.endsWith("/subscribe")) {
+        writable = false;
+        return response(200, { installationId: "issued-id", managementSecret: "issued-secret" });
+      }
+      if (!remoteAvailable) throw new Error("Offline");
+      return response(200, { ok: true });
+    },
+  });
+  await flush();
+  harness.input("hot").checked = true;
+  await harness.elements["notification-enable"].emit("click");
+  await flush();
+  assert.equal(harness.currentSubscription(), null);
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "error");
+  assert.equal(JSON.stringify(harness.window.DealNotifications.getPublicState()).includes("issued-secret"), false);
+  writable = true;
+  remoteAvailable = true;
+  await harness.elements["notification-settings-button"].emit("click");
+  await flush();
+  const cleanup = harness.calls.filter((call) => call.url.endsWith("/disable"));
+  assert.ok(cleanup.length >= 2);
+  assert.equal(cleanup[cleanup.length - 1].body.managementSecret, "issued-secret");
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "synced");
+}
+
 async function testOrphanedEndpointConflictReenrolls() {
   const harness = createHarness({
     async fetch(call, number) {
@@ -1587,8 +1636,74 @@ async function testOrphanedEndpointConflictReenrolls() {
   assert.equal(harness.window.DealNotifications.getPublicState().enrolled, true);
 }
 
+async function testSupersededEnrollmentRetainsCredentialsWhenStorageFails() {
+  const started = deferred();
+  const pending = deferred();
+  const harness = createHarness({
+    hasSubscription: false,
+    locks: createLockManager(),
+    storageWrite(key) {
+      if (key === "deal-alert-installation-provisional-v1") throw new Error("Quota exceeded");
+    },
+    async fetch(call) {
+      if (call.url.endsWith("/subscribe")) {
+        started.resolve();
+        return await pending.promise;
+      }
+      return response(200, { ok: true });
+    },
+  });
+  await flush();
+  harness.input("hot").checked = true;
+  const enabling = harness.elements["notification-enable"].emit("click");
+  await started.promise;
+  await harness.elements["notification-disable"].emit("click");
+  pending.resolve(response(200, { installationId: "issued-id", managementSecret: "issued-secret" }));
+  await enabling;
+  await flush();
+  assert.equal(harness.currentSubscription(), null);
+  assert.ok(harness.calls.some((call) => call.url.endsWith("/disable") && call.body.managementSecret === "issued-secret"));
+  assert.equal(harness.window.DealNotifications.getPublicState().enrolled, false);
+}
+
+async function testMemoryOnlyEnrollmentIsRevokedWhenItsSuccessorCannotPersist() {
+  const started = deferred();
+  const pending = deferred();
+  const harness = createHarness({
+    hasSubscription: false,
+    locks: createLockManager(),
+    storageWrite(key) {
+      if (key === "deal-alert-installation-v1" || key === "deal-alert-installation-provisional-v1") {
+        throw new Error("Quota exceeded");
+      }
+    },
+    async fetch(call, number) {
+      if (number === 1) {
+        started.resolve();
+        return await pending.promise;
+      }
+      return call.url.endsWith("/disable") ? response(200, { ok: true })
+        : response(200, { installationId: "issued-id", managementSecret: null });
+    },
+  });
+  await flush();
+  const first = harness.window.DealNotifications.saveRadarRules(radarEnvelope(), { allowPermissionPrompt: true });
+  await started.promise;
+  const second = harness.window.DealNotifications.saveRadarRules(radarEnvelope(), { allowPermissionPrompt: true });
+  pending.resolve(response(200, { installationId: "issued-id", managementSecret: "issued-secret" }));
+  await first;
+  await second;
+  await flush();
+  assert.equal(harness.currentSubscription(), null, "an in-memory provisional secret is not proof of durable enrollment");
+  assert.ok(harness.calls.some((call) => call.url.endsWith("/disable") && call.body.managementSecret === "issued-secret"));
+}
+
 (async function run() {
+  await runTest("BUG-006 memory-only successor compensation", testMemoryOnlyEnrollmentIsRevokedWhenItsSuccessorCannotPersist);
+  await runTest("BUG-006 enrollment storage compensation", testEnrollmentStorageFailureCompensates);
+  await runTest("BUG-006 enrollment cleanup survives blocked storage", testEnrollmentStorageFailureRetainsCleanup);
   await runTest("BUG-003 orphaned endpoint conflict recovery", testOrphanedEndpointConflictReenrolls);
+  await runTest("BUG-006 superseded enrollment storage compensation", testSupersededEnrollmentRetainsCredentialsWhenStorageFails);
   await runTest("stale installation recovery", testStaleInstallationRecovers);
   await runTest("local Disable cleanup", testDisableAlwaysCleansUpLocally);
   await runTest("generic auth error", testGenericAuthErrorDoesNotReplaceSubscription);
