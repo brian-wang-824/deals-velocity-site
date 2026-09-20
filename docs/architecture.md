@@ -46,6 +46,8 @@ Publication versions are lowercase SHA-256 values, immutable snapshots use `v1/Y
 The public `deal_data_publications` table is the small readable index, the `deal-snapshots` bucket is public, and the compressed `deal-state` bucket is private.
 The Edge Function accepts at most 2 MiB for either decoded snapshot or state and at most 3 MiB for the combined request.
 Retention keeps the newest 48 publications and deletes at most three expired publications per background pass.
+Failed publication requests retain immutable uploads because a lost response or concurrent request may already have registered them.
+Unregistered objects can be reused by a retry and otherwise require separate, coordinated reconciliation.
 The producer, Edge validator, and browser independently validate their boundary instead of trusting another runtime.
 
 ## Browser core and feature seam
@@ -120,6 +122,8 @@ Missing, blocked, corrupt, or over-quota IndexedDB disables only this feature, a
 ### Notifications
 
 Notification installations are anonymous per-device records with a private management secret stored in the browser.
+New enrollment cannot replace an existing endpoint's installation credentials; a browser that lost its credentials must rotate its local push endpoint before enrolling again.
+Push transport accepts HTTPS endpoints only from the supported Google, Mozilla, Apple, and Windows provider hosts, with bounded, structurally valid encryption keys.
 The frozen `window.DealNotifications` adapter exposes only sanitized public state, state subscription, and Keep Tabs rule saving, never raw installation credentials or provider errors.
 The notification function accepts a maximum 32 KiB subscribe request and an 8 KiB remote Keep Tabs envelope.
 Web Push payloads are bounded to 3,500 UTF-8 bytes, use high urgency, and request a 24-hour TTL.

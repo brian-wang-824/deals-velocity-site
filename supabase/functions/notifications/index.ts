@@ -11,6 +11,7 @@ import {
   normalizeThresholds,
   PUSH_DELIVERY_OPTIONS,
   processNotificationSnapshot,
+  validPushSubscription,
   validateRemoteRadarEnvelope,
 } from "./logic.mjs";
 
@@ -78,7 +79,7 @@ async function subscribe(req: Request, body: any) {
     }
   }
   const subscription = body.subscription;
-  if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+  if (!validPushSubscription(subscription)) {
     return response({ error: "Invalid push subscription." }, 400);
   }
 
@@ -122,9 +123,12 @@ async function subscribe(req: Request, body: any) {
   };
   const query = existing
     ? supabase.from("push_subscriptions").update(record).eq("id", existing.id)
-    : supabase.from("push_subscriptions").upsert(record, { onConflict: "endpoint" });
+    : supabase.from("push_subscriptions").insert(record);
   const { error } = await query;
   if (error) {
+    if (error.code === "23505") {
+      return response({ error: "This push endpoint is already registered.", code: "endpoint_in_use" }, 409);
+    }
     // Database details can echo the rejected row, including private Radar
     // criteria. Keep operational logging to the provider's stable error code.
     console.error("Could not save push subscription", { code: error.code });
@@ -183,6 +187,13 @@ async function markDelivery(delivery: any, values: Record<string, unknown>) {
 
 async function sendDelivery(delivery: any): Promise<boolean> {
   let pushError: any = null;
+  if (!validPushSubscription({ endpoint: delivery.endpoint, keys: { p256dh: delivery.p256dh, auth: delivery.auth } })) {
+    await markDelivery(delivery, {
+      status: DELIVERY_STATUS.FAILED_PERMANENT,
+      error_message: "invalid_push_subscription",
+    });
+    return false;
+  }
   if (payloadByteLength(delivery.payload) > MAX_PUSH_PAYLOAD_BYTES) {
     await markDelivery(delivery, {
       status: DELIVERY_STATUS.FAILED_PERMANENT,

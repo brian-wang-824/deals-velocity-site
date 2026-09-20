@@ -147,22 +147,6 @@ async function findPublication(version: string): Promise<any | null> {
   return data;
 }
 
-async function cleanupCreatedObjects(
-  metadata: PublicationMetadata,
-  snapshotCreated: boolean,
-  stateCreated: boolean,
-): Promise<void> {
-  try {
-    if (snapshotCreated) await removeObjectQuietly(PUBLIC_BUCKET, metadata.snapshotPath);
-    if (stateCreated) await removeObjectQuietly(STATE_BUCKET, metadata.statePath);
-  } catch (error) {
-    console.error("Could not clean up an unregistered deal-data upload", {
-      version: metadata.version,
-      error: String(error),
-    });
-  }
-}
-
 async function cleanupExpiredPublications(): Promise<void> {
   try {
     const { data, error } = await supabase.from(PUBLICATION_TABLE)
@@ -310,78 +294,71 @@ async function publish(req: Request): Promise<Response> {
   const compressedState = await gzip(stateBytes);
   if (compressedState.byteLength > MAX_JSON_BYTES) throw new HttpError(413, "Compressed state exceeds the storage size limit.");
 
-  let snapshotCreated = false;
-  let stateCreated = false;
-  let registered = false;
-  try {
-    snapshotCreated = await uploadImmutable(
-      PUBLIC_BUCKET,
-      metadata.snapshotPath,
-      snapshotBytes,
-      "application/json",
-      "31536000",
-      async (existing) => await sha256Hex(existing) === metadata.snapshotSha256,
-    );
-    stateCreated = await uploadImmutable(
-      STATE_BUCKET,
-      metadata.statePath,
-      compressedState,
-      "application/gzip",
-      "3600",
-      async (existing) => {
-        try {
-          return await sha256Hex(await gunzip(existing)) === metadata.stateSha256;
-        } catch (_error) {
-          return false;
-        }
-      },
-    );
-
-    const { data: inserted, error: registrationError } = await supabase.rpc(
-      "register_deal_data_publication",
-      {
-        target_version: metadata.version,
-        target_parent_version: metadata.parentVersion,
-        target_scraped_at: metadata.scrapedAt,
-        target_snapshot_path: metadata.snapshotPath,
-        target_state_path: metadata.statePath,
-        target_snapshot_sha256: metadata.snapshotSha256,
-        target_state_sha256: metadata.stateSha256,
-        target_deal_count: metadata.dealCount,
-      },
-    );
-    if (registrationError) {
-      const concurrent = await findPublication(metadata.version);
-      if (concurrent && publicationMatches(concurrent, metadata)) {
-        scheduleRetentionCleanup();
-        return jsonResponse({
-          ok: true,
-          published: false,
-          version: metadata.version,
-          snapshot_path: metadata.snapshotPath,
-          scraped_at: metadata.scrapedAt,
-        });
+  // Content-addressed objects can be reused by a concurrent publisher, and a
+  // failed RPC response does not prove registration failed. Never delete these
+  // uploads on request failure; only retention removes expired publications.
+  await uploadImmutable(
+    PUBLIC_BUCKET,
+    metadata.snapshotPath,
+    snapshotBytes,
+    "application/json",
+    "31536000",
+    async (existing) => await sha256Hex(existing) === metadata.snapshotSha256,
+  );
+  await uploadImmutable(
+    STATE_BUCKET,
+    metadata.statePath,
+    compressedState,
+    "application/gzip",
+    "3600",
+    async (existing) => {
+      try {
+        return await sha256Hex(await gunzip(existing)) === metadata.stateSha256;
+      } catch (_error) {
+        return false;
       }
-      console.error("Deal-data publication registration failed", {
-        code: registrationError.code,
-        message: registrationError.message,
-      });
-      throw new HttpError(409, "Publication is stale or conflicts with the current version.");
-    }
-    registered = true;
+    },
+  );
 
-    scheduleRetentionCleanup();
-    return jsonResponse({
-      ok: true,
-      published: Boolean(inserted),
-      version: metadata.version,
-      snapshot_path: metadata.snapshotPath,
-      scraped_at: metadata.scrapedAt,
+  const { data: inserted, error: registrationError } = await supabase.rpc(
+    "register_deal_data_publication",
+    {
+      target_version: metadata.version,
+      target_parent_version: metadata.parentVersion,
+      target_scraped_at: metadata.scrapedAt,
+      target_snapshot_path: metadata.snapshotPath,
+      target_state_path: metadata.statePath,
+      target_snapshot_sha256: metadata.snapshotSha256,
+      target_state_sha256: metadata.stateSha256,
+      target_deal_count: metadata.dealCount,
+    },
+  );
+  if (registrationError) {
+    const concurrent = await findPublication(metadata.version);
+    if (concurrent && publicationMatches(concurrent, metadata)) {
+      scheduleRetentionCleanup();
+      return jsonResponse({
+        ok: true,
+        published: false,
+        version: metadata.version,
+        snapshot_path: metadata.snapshotPath,
+        scraped_at: metadata.scrapedAt,
+      });
+    }
+    console.error("Deal-data publication registration failed", {
+      code: registrationError.code,
+      message: registrationError.message,
     });
-  } catch (error) {
-    if (!registered) await cleanupCreatedObjects(metadata, snapshotCreated, stateCreated);
-    throw error;
+    throw new HttpError(409, "Publication is stale or conflicts with the current version.");
   }
+  scheduleRetentionCleanup();
+  return jsonResponse({
+    ok: true,
+    published: Boolean(inserted),
+    version: metadata.version,
+    snapshot_path: metadata.snapshotPath,
+    scraped_at: metadata.scrapedAt,
+  });
 }
 
 Deno.serve(async (req) => {

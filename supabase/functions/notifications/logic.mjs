@@ -4,6 +4,40 @@ export const MAX_RADAR_ENVELOPE_BYTES = 8 * 1024;
 export const MAX_SUBSCRIBE_REQUEST_BYTES = 32 * 1024;
 export const MAX_PUSH_PAYLOAD_BYTES = 3500;
 
+// A public enrollment endpoint must not become an arbitrary outbound HTTP
+// client. Provider ownership also prevents private-address DNS rebinding.
+const PUSH_PROVIDER_HOSTS = new Set([
+  "fcm.googleapis.com",
+  "android.googleapis.com",
+  "updates.push.services.mozilla.com",
+]);
+
+function decodedPushKey(value, length) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]+={0,2}$/.test(value)) return null;
+  try {
+    const decoded = atob(value.replace(/-/g, "+").replace(/_/g, "/"));
+    return decoded.length === length ? decoded : null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+export function validPushSubscription(subscription) {
+  const endpoint = subscription?.endpoint;
+  if (typeof endpoint !== "string" || endpoint.length > 4096 || /[\u0000-\u0020\u007f\\]/.test(endpoint)) return false;
+  let url;
+  try { url = new URL(endpoint); } catch (_error) { return false; }
+  if (url.protocol !== "https:" || url.port && url.port !== "443" || url.username || url.password || url.hash) return false;
+  // web-push uses Node's legacy URL parser. In particular, an encoded hostname
+  // accepted by WHATWG URL can become an empty transport hostname (localhost).
+  const authority = /^https:\/\/([a-z0-9.-]+)(?::443)?(?:\/|\?|$)/i.exec(endpoint);
+  if (!authority || authority[1].toLowerCase() !== url.hostname) return false;
+  if (!PUSH_PROVIDER_HOSTS.has(url.hostname) &&
+      !/^(?:[a-z0-9-]+\.)+(?:notify\.windows\.com|push\.apple\.com)$/.test(url.hostname)) return false;
+  const publicKey = decodedPushKey(subscription?.keys?.p256dh, 65);
+  return Boolean(publicKey && publicKey.charCodeAt(0) === 4 && decodedPushKey(subscription?.keys?.auth, 16));
+}
+
 export const PUSH_DELIVERY_OPTIONS = Object.freeze({
   // Request enough retention for an overnight Android Doze interval without
   // allowing time-sensitive deal notifications to arrive more than a day late.
