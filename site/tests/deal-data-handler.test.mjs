@@ -163,3 +163,21 @@ test("publication and an identical retry remain successful", async () => {
   assert.equal(app.objects.size, 2);
   assert.equal((await app.getState()).status, 200);
 });
+
+test("invalid historical calendar dates are rejected before storage or registration", async () => {
+  const app = harness();
+  const body = publicationBody();
+  body.state.snapshots.unshift({ scraped_at: "2026-02-30T12:00:00Z", votes: { "1": 0 } });
+  assert.equal((await app.publish(body)).status, 400);
+  assert.equal(app.publications.size, 0);
+  assert.equal(app.objects.size, 0);
+});
+
+test("unsafe deal URL schemes are rejected before publication", async () => {
+  const app = harness();
+  const body = publicationBody();
+  body.snapshot.deals[0].url = "java\nscript:alert(1)";
+  assert.equal((await app.publish(body)).status, 400);
+  assert.equal(app.publications.size, 0);
+  assert.equal(app.objects.size, 0);
+});
