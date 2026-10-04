@@ -49,6 +49,7 @@ _ABS_DATE_RE = re.compile(
 )
 _YESTERDAY_RE = re.compile(r"Yesterday\s+(\d{1,2}):(\d{2})\s*(AM|PM)", re.IGNORECASE)
 _TODAY_RE = re.compile(r"Today\s+(\d{1,2}):(\d{2})\s*(AM|PM)", re.IGNORECASE)
+_DAYS_AGO_RE = re.compile(r"(\d+)\s*days?\s*ago", re.IGNORECASE)
 _HOURS_AGO_RE = re.compile(r"(\d+)\s*h(?:\s*\d+\s*m)?\s*ago", re.IGNORECASE)
 _MINUTES_AGO_RE = re.compile(r"(\d+)\s*m\s*ago", re.IGNORECASE)
 _CURRENCY_AMOUNT_RE = re.compile(r"\$\s*(\d[\d,]*(?:\.\d+)?)")
@@ -112,7 +113,7 @@ def _parse_time_to_datetime(time_str: str, reference_date: datetime) -> Optional
 
     Handles absolute dates ("Jun 18, 2026 03:17 AM"), relative dates
     ("Yesterday 07:27 PM", "Today 04:18 AM"), and relative times
-    ("2h ago", "30m ago", "2h 30m ago"). Slickdeals times are already UTC.
+    ("2 days ago", "2h ago", "30m ago", "2h 30m ago"). Slickdeals times are already UTC.
     """
     if not time_str:
         return None
@@ -163,6 +164,10 @@ def _parse_time_to_datetime(time_str: str, reference_date: datetime) -> Optional
         except ValueError:
             pass
 
+    days_match = _DAYS_AGO_RE.search(time_str)
+    if days_match:
+        return (reference_date - timedelta(days=int(days_match.group(1)))).replace(tzinfo=None)
+
     hours_match = _HOURS_AGO_RE.search(time_str)
     minutes_match = _MINUTES_AGO_RE.search(time_str)
     if hours_match or minutes_match:
@@ -173,13 +178,20 @@ def _parse_time_to_datetime(time_str: str, reference_date: datetime) -> Optional
     return None
 
 
+def _card_text(element) -> str:
+    """Collapse whitespace while preserving spaces around inline markup."""
+    return " ".join(element.get_text().split())
+
+
 def _parse_posted_time(timestamp_el, scraped_at: datetime) -> Optional[datetime]:
     if not timestamp_el:
         return None
-    time_str = timestamp_el.get("title") or timestamp_el.get_text(strip=True)
-    if not time_str:
-        return None
-    return _parse_time_to_datetime(time_str, scraped_at)
+    for time_str in (timestamp_el.get("title"), _card_text(timestamp_el)):
+        if time_str:
+            parsed_time = _parse_time_to_datetime(time_str, scraped_at)
+            if parsed_time is not None:
+                return parsed_time
+    return None
 
 
 def _scraped_at_fallback(scraped_at: datetime) -> datetime:
@@ -240,17 +252,17 @@ def parse_deals(html: str, scraped_at: Optional[datetime] = None) -> list[Deal]:
             continue
 
         title_el = card.select_one("a.dealCard__title")
-        title = title_el.get_text(strip=True) if title_el else "Untitled deal"
+        title = _card_text(title_el) if title_el else "Untitled deal"
         href = title_el.get("href") if title_el else None
         url = _deal_url(href)
 
         store_el = card.select_one(".dealCard__storeLink")
-        store = store_el.get_text(strip=True) if store_el else ""
+        store = _card_text(store_el) if store_el else ""
 
         price_el = card.select_one(".dealCard__price")
         original_el = card.select_one(".dealCard__originalPrice")
-        price = price_el.get_text(strip=True) if price_el else None
-        original_price = original_el.get_text(strip=True) if original_el else None
+        price = _card_text(price_el) if price_el else None
+        original_price = _card_text(original_el) if original_el else None
 
         vote_el = card.select_one(".dealCardSocialControls__voteCount")
         comment_el = card.select_one(".dealCardSocialControls__commentsCount")
@@ -263,7 +275,7 @@ def parse_deals(html: str, scraped_at: Optional[datetime] = None) -> list[Deal]:
         posted_time = _scraped_at_fallback(scraped_at)
         posted_time_source = "card"
         if timestamp_el:
-            posted_label = timestamp_el.get("title") or timestamp_el.get_text(strip=True)
+            posted_label = timestamp_el.get("title") or _card_text(timestamp_el)
             posted_time = _parse_posted_time(timestamp_el, scraped_at) or _scraped_at_fallback(scraped_at)
         else:
             posted_label = "frontpage timestamp unavailable"

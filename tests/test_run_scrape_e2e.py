@@ -85,6 +85,59 @@ def _context(state=None, parent_version=PARENT_VERSION, state_version=PARENT_VER
 
 class TestRunScrapeEndToEnd(unittest.IsolatedAsyncioTestCase):
     @unittest.skipIf(scraper_module.httpx is None, "httpx not installed")
+    async def test_frontpage_card_text_and_posted_ages_reach_publication(self):
+        html = """<div class="dealCard" data-threadid="1">
+          <a class="dealCard__title" href="/f/1">Premium <span>USB</span> Cable with Wi<span>Fi</span></a>
+          <span class="dealCard__storeLink">Best <b>Buy</b></span>
+          <span class="dealCard__price">Free <span>w/</span> $35+ purchase</span>
+          <span class="dealCard__originalPrice">Was <b>$50</b></span>
+          <span class="dealCard__timestamp" title="unknown date">30m ago</span>
+        </div><div class="dealCard" data-threadid="2">
+          <a class="dealCard__title" href="/f/2">Two-day-old deal</a>
+          <span class="dealCard__price">$<b>1</b>0</span>
+          <span class="dealCard__timestamp">2 days <b>ago</b></span>
+        </div>"""
+        captured = {}
+        requests = []
+
+        def frontpage(request):
+            requests.append(request.url.path)
+            return scraper_module.httpx.Response(200, text=html)
+
+        def publish(snapshot, state, parent_version):
+            captured.update({"snapshot": snapshot, "state": state})
+            return _publication(snapshot)
+
+        async with scraper_module.httpx.AsyncClient(
+            transport=scraper_module.httpx.MockTransport(frontpage)
+        ) as client:
+            async def fetch():
+                return await scraper_module.fetch_frontpage_deals(client=client)
+
+            with (
+                patch.object(run_scrape, "datetime", _FixedDateTime),
+                patch.object(scraper_module, "datetime", _FixedDateTime),
+                patch.object(run_scrape, "fetch_publication_context", return_value=run_scrape._empty_publication_context()),
+                patch.object(run_scrape, "fetch_frontpage_deals", side_effect=fetch),
+                patch.object(run_scrape, "publish_snapshot", side_effect=publish),
+                patch.object(run_scrape, "dispatch_notifications", return_value=True),
+            ):
+                await run_scrape.run()
+
+        self.assertEqual(requests, ["/"])
+        deals = {deal["thread_id"]: deal for deal in captured["snapshot"]["deals"]}
+        self.assertEqual(deals["1"]["title"], "Premium USB Cable with WiFi")
+        self.assertEqual(deals["1"]["store"], "Best Buy")
+        self.assertEqual(deals["1"]["price"], "Free w/ $35+ purchase")
+        self.assertEqual(deals["1"]["original_price"], "Was $50")
+        self.assertEqual(deals["1"]["posted_time"], "2026-07-18T12:30:00Z")
+        self.assertEqual(deals["2"]["price"], "$10")
+        self.assertEqual(deals["2"]["posted_label"], "2 days ago")
+        self.assertEqual(deals["2"]["posted_time"], "2026-07-16T13:00:00Z")
+        self.assertEqual(captured["snapshot"]["count"], 2)
+        self.assertEqual(captured["state"]["snapshots"][-1]["votes"], {"1": 0, "2": 0})
+
+    @unittest.skipIf(scraper_module.httpx is None, "httpx not installed")
     async def test_frontpage_signed_votes_and_compound_age_reach_publication(self):
         html = """<div class="dealCard" data-threadid="1">
           <a class="dealCard__title" href="/f/1-falling">Falling deal</a>

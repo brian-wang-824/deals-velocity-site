@@ -30,6 +30,50 @@ class TestParseDeals(unittest.TestCase):
         self.assertTrue(all(d.thread_id for d in self.deals))
         self.assertNotIn("No Thread ID", [d.title for d in self.deals])
 
+    def test_inline_card_text_preserves_word_boundaries_and_compounds(self):
+        html = """<div class="dealCard" data-threadid="1">
+          <a class="dealCard__title" href="/f/1">Premium <span>USB</span> Cable with Wi<span>Fi</span></a>
+          <span class="dealCard__storeLink">Best <b>Buy</b></span>
+        </div>"""
+        deal = parse_deals(html, scraped_at=SCRAPED_AT)[0]
+        self.assertEqual(deal.title, "Premium USB Cable with WiFi")
+        self.assertEqual(deal.store, "Best Buy")
+
+    def test_invalid_timestamp_tooltip_uses_valid_visible_age(self):
+        html = """<div class="dealCard" data-threadid="1">
+          <span class="dealCard__timestamp" title="unknown date">30m ago</span>
+        </div>"""
+        deal = parse_deals(html, scraped_at=SCRAPED_AT)[0]
+        self.assertEqual(deal.posted_time, datetime(2026, 6, 22, 15, 30, 0))
+        self.assertEqual(deal.posted_time_source, "card")
+
+    def test_inline_offer_currency_and_timestamp_preserve_visible_text(self):
+        html = """<div class="dealCard" data-threadid="1">
+          <span class="dealCard__price">Free <span>w/</span> $35+ purchase</span>
+          <span class="dealCard__originalPrice">Was <b>$50</b></span>
+          <span class="dealCard__timestamp">Today <b>12:00</b> PM</span>
+        </div><div class="dealCard" data-threadid="2">
+          <span class="dealCard__price">$<b>1</b>0</span>
+        </div>"""
+        first, second = parse_deals(html, scraped_at=SCRAPED_AT)
+        self.assertEqual(first.price, "Free w/ $35+ purchase")
+        self.assertEqual(first.original_price, "Was $50")
+        self.assertEqual(first.posted_label, "Today 12:00 PM")
+        self.assertEqual(first.posted_time, datetime(2026, 6, 22, 12, 0, 0))
+        self.assertEqual(second.price, "$10")
+
+    def test_day_relative_card_age_does_not_look_newly_posted(self):
+        for label, expected in (
+            ("1 day ago", datetime(2026, 6, 21, 16, 0, 0)),
+            ("2 days ago", datetime(2026, 6, 20, 16, 0, 0)),
+        ):
+            with self.subTest(label=label):
+                html = (
+                    '<div class="dealCard" data-threadid="1">'
+                    f'<span class="dealCard__timestamp">{label}</span></div>'
+                )
+                self.assertEqual(parse_deals(html, scraped_at=SCRAPED_AT)[0].posted_time, expected)
+
     def test_unsafe_deal_urls_fall_back_to_source_homepage(self):
         for href in (
             "javascript:alert(1)",
