@@ -187,6 +187,48 @@ assert.equal(boundedPayload.url, "/");
 assert.equal(boundedPayload.icon, "/icons/app-icon-192.png");
 assert.equal(boundedPayload.tag, "deal-alert:hot");
 
+const unicodeDeal = deal({
+  title: "Café \u{1f6d2} laptop",
+  store: "店",
+  thread_id: "\u{1f6d2}".repeat(128),
+  url: "https://slickdeals.net/f/1",
+  image_url: "https://images.example.test/preview?token=" + "x".repeat(5000),
+});
+for (const source of ["threshold", "radar", "both"]) {
+  const metadata = { source, matched_rule_count: 2 };
+  const iconFallback = notificationPayload(unicodeDeal, metadata);
+  assert.deepEqual(iconFallback, notificationPayload({ ...unicodeDeal, image_url: null }, metadata),
+    "an oversized optional icon must not sacrifice valid Unicode deal text, identity, or destination");
+  const genericWithIconFallback = notificationPayload({ ...unicodeDeal, title: "\u{1f6d2}".repeat(1000) }, metadata);
+  assert.equal(genericWithIconFallback.title, "HOT: Order Up!");
+  assert.equal(genericWithIconFallback.body, source === "threshold" ? "Tap to view this deal." : "Keep Tabs found a match.");
+  assert.equal(genericWithIconFallback.icon, "/icons/app-icon-192.png");
+  assert.equal(genericWithIconFallback.url, unicodeDeal.url);
+  assert.equal(genericWithIconFallback.tag, `${unicodeDeal.thread_id}:hot`);
+  assert.equal(genericWithIconFallback.source, source);
+  assert.equal(genericWithIconFallback.matched_rule_count, 2);
+  assert.ok(payloadByteLength(iconFallback) <= MAX_PUSH_PAYLOAD_BYTES);
+  assert.ok(payloadByteLength(genericWithIconFallback) <= MAX_PUSH_PAYLOAD_BYTES);
+}
+const smallIconGeneric = notificationPayload({ ...unicodeDeal, title: "x".repeat(5000), image_url: "/small-icon.png" });
+assert.equal(smallIconGeneric.icon, "/small-icon.png", "an existing fitting generic payload keeps its original icon");
+assert.equal(smallIconGeneric.url, unicodeDeal.url);
+assert.equal(smallIconGeneric.tag, `${unicodeDeal.thread_id}:hot`);
+
+const byteBoundaryDeal = { ...unicodeDeal, title: "Café \u{1f6d2} \"", image_url: null };
+const boundaryMetadata = { source: "both", matched_rule_count: 2 };
+const remainingBytes = MAX_PUSH_PAYLOAD_BYTES - payloadByteLength(notificationPayload(byteBoundaryDeal, boundaryMetadata));
+byteBoundaryDeal.title += "x".repeat(remainingBytes);
+const exactBytePayload = notificationPayload(byteBoundaryDeal, boundaryMetadata);
+assert.equal(payloadByteLength(exactBytePayload), MAX_PUSH_PAYLOAD_BYTES);
+assert.equal(Buffer.byteLength(JSON.stringify(exactBytePayload), "utf8"), MAX_PUSH_PAYLOAD_BYTES);
+assert.equal(exactBytePayload.title, `HOT: ${byteBoundaryDeal.title}`, "the exact byte boundary preserves complete Unicode text");
+const overBytePayload = notificationPayload({ ...byteBoundaryDeal, title: byteBoundaryDeal.title + "x" }, boundaryMetadata);
+assert.equal(overBytePayload.title, "HOT: Order Up!");
+assert.equal(overBytePayload.url, byteBoundaryDeal.url);
+assert.equal(overBytePayload.tag, `${byteBoundaryDeal.thread_id}:hot`);
+assert.ok(payloadByteLength(overBytePayload) <= MAX_PUSH_PAYLOAD_BYTES);
+
 assert.deepEqual(classifyPushError({ statusCode: 413, message: "provider detail" }), {
   status: "failed_permanent",
   errorMessage: "payload_too_large",

@@ -15,6 +15,8 @@ Anyone operating or deploying this project is responsible for authorization and 
 - Keep Tabs stores up to five accountless rules in one browser and synchronizes only push-enabled rule projections when the user enables the Deal Bell.
 - Since You Were Away compares the current snapshot with the last snapshot visibly acknowledged by the same browser and reports new, heated, cooled, departed, and high-movement deals.
 
+Background refresh failures keep the last successful count visible and show a retrying status until the next successful poll.
+
 Keep Tabs rules and catch-up baselines do not sync across devices.
 “Left the frontpage” means only that a deal is absent from the current frontpage snapshot; it does not claim that the deal expired or became unavailable.
 The first observation of an empty deployment or newly seen deal seeds history, so comparison-based velocity appears only after a later observation.

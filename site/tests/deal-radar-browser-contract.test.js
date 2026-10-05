@@ -33,6 +33,23 @@ class MiniElement {
 
   get firstChild() { return this.children[0] || null; }
 
+  get tabIndex() {
+    if (this.hasAttribute("tabindex")) return Number(this.getAttribute("tabindex"));
+    return ["BUTTON", "INPUT", "SELECT", "TEXTAREA"].includes(this.tagName) ? 0 : -1;
+  }
+
+  querySelectorAll() {
+    const result = [];
+    const pending = this.children.slice();
+    while (pending.length) {
+      const child = pending.shift();
+      if (["BUTTON", "INPUT", "SELECT", "TEXTAREA"].includes(child.tagName) ||
+          child.hasAttribute("tabindex") || child.tagName === "A" && child.hasAttribute("href")) result.push(child);
+      pending.unshift(...child.children);
+    }
+    return result;
+  }
+
   get hidden() { return this._hidden; }
 
   set hidden(value) {
@@ -133,6 +150,7 @@ class MiniElement {
       candidate = candidate.parentNode;
     }
     this.ownerDocument.activeElement = this;
+    (this.ownerDocument.listeners.focusin || []).forEach((listener) => listener({ target: this }));
   }
 
   showModal() {
@@ -150,13 +168,30 @@ class MiniElement {
 }
 
 class MiniDocument {
-  constructor() {
+  constructor(nativeDialog = true) {
+    this.nativeDialog = nativeDialog;
     this.head = new MiniElement("head", this);
     this.body = new MiniElement("body", this);
     this.activeElement = this.body;
+    this.listeners = Object.create(null);
   }
 
-  createElement(tagName) { return new MiniElement(tagName, this); }
+  addEventListener(type, listener) {
+    (this.listeners[type] || (this.listeners[type] = [])).push(listener);
+  }
+
+  async emit(type, event) {
+    for (const listener of this.listeners[type] || []) await listener(Object.assign({ type }, event));
+  }
+
+  createElement(tagName) {
+    const element = new MiniElement(tagName, this);
+    if (!this.nativeDialog && element.tagName === "DIALOG") {
+      element.showModal = undefined;
+      element.close = undefined;
+    }
+    return element;
+  }
 
   getElementById(id) {
     return findElement([this.head, this.body], (element) => element.id === id);
@@ -313,7 +348,7 @@ function createSharedStorage(initialStorage = new Map()) {
 let harnessSequence = 0;
 
 function createHarness(options = {}) {
-  const documentObject = new MiniDocument();
+  const documentObject = new MiniDocument(options.nativeDialog !== false);
   const rail = documentObject.createElement("div");
   rail.className = "rail-controls";
   documentObject.body.appendChild(rail);
@@ -510,6 +545,177 @@ async function enablePush(harness) {
 }
 
 (async function run() {
+  {
+    const harness = createHarness({ nativeDialog: false, rules: [] });
+    const dialog = harness.document.getElementById("deal-radar-dialog");
+    const opener = harness.document.getElementById("deal-radar-button");
+    const close = byFocusKey(harness, "dialog:close");
+    const rail = opener.parentNode;
+    rail.setAttribute("aria-hidden", "false");
+    rail.setAttribute("inert", "existing-value");
+    const search = harness.document.createElement("input");
+    rail.appendChild(search);
+    await opener.click();
+    let prevented = false;
+    await dialog.emit("keydown", { key: "Tab", shiftKey: true, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true, "reverse Tab stays inside fallback Keep Tabs");
+    assert.strictEqual(harness.document.activeElement, byFocusKey(harness, "toolbar:new"));
+    await dialog.emit("keydown", { key: "Tab", preventDefault() {} });
+    assert.strictEqual(harness.document.activeElement, close, "forward Tab wraps past the last visible control");
+    assert.equal(dialog.getAttribute("aria-modal"), "true");
+    assert.equal(rail.getAttribute("aria-hidden"), "true");
+    search.focus();
+    assert.strictEqual(harness.document.activeElement, close, "background programmatic focus is contained");
+    await byFocusKey(harness, "toolbar:new").click();
+    const cancel = findElement([dialog], (element) => element.textContent === "Cancel");
+    cancel.focus();
+    await dialog.emit("keydown", { key: "Tab", preventDefault() {} });
+    assert.strictEqual(harness.document.activeElement, close, "opening the editor updates the tab boundary");
+    cancel.disabled = true;
+    await dialog.emit("keydown", { key: "Tab", shiftKey: true, preventDefault() {} });
+    assert.strictEqual(harness.document.activeElement, saveButton(harness), "disabled editor controls are skipped");
+    const validation = harness.document.getElementById("deal-radar-validation");
+    validation.hidden = false;
+    validation.focus();
+    assert.strictEqual(harness.document.activeElement, validation, "intentional in-dialog status focus is preserved");
+    let consumed = 0;
+    const event = { target: search, preventDefault() { consumed += 1; }, stopPropagation() { consumed += 1; } };
+    await harness.document.emit("pointerdown", event);
+    assert.equal(dialog.open, true, "pointerdown does not expose a click-through gap");
+    await harness.document.emit("click", event);
+    assert.equal(consumed, 4);
+    assert.equal(dialog.open, false);
+    assert.strictEqual(harness.document.activeElement, opener);
+    assert.equal(rail.getAttribute("aria-hidden"), "false");
+    assert.equal(rail.getAttribute("inert"), "existing-value");
+    assert.equal(dialog.getAttribute("aria-modal"), null);
+    const native = createHarness();
+    const nativeOpen = native.document.getElementById("deal-radar-button");
+    await nativeOpen.click();
+    let nativePrevented = false;
+    await native.document.getElementById("deal-radar-dialog").emit("keydown", { key: "Tab", shiftKey: true, preventDefault() { nativePrevented = true; } });
+    assert.equal(nativePrevented, false, "native Tab handling remains unchanged");
+    assert.equal(nativeOpen.parentNode.getAttribute("inert"), null);
+    assert.equal(nativeOpen.parentNode.getAttribute("aria-hidden"), null);
+  }
+
+  for (const nativeDialog of [true, false]) {
+    const harness = createHarness({ nativeDialog });
+    const open = harness.document.getElementById("deal-radar-button");
+    const dialog = harness.document.getElementById("deal-radar-dialog");
+    if (!nativeDialog) {
+      assert.equal(dialog.hidden, true, "fallback dialogs are explicitly hidden before opening");
+      assert.equal(dialog.getAttribute("role"), "dialog");
+    }
+    for (const key of ["Escape", "Esc"]) {
+      await open.click();
+      assert.equal(dialog.hidden, false, "opening makes the fallback content visible");
+      let prevented = false;
+      await dialog.emit("keydown", { key, preventDefault() { prevented = true; } });
+      if (nativeDialog) {
+        assert.equal(prevented, false, "native dialog Escape retains browser default behavior");
+        assert.equal(dialog.open, true, "the native close is left to the browser");
+        dialog.close();
+      } else {
+        assert.equal(prevented, true, "fallback Escape handles the close action");
+      }
+      assert.equal(dialog.open, false, `${key} closes the fallback or native dialog`);
+      if (!nativeDialog) assert.equal(dialog.hidden, true, `${key} explicitly hides the fallback content`);
+      assert.equal(harness.document.activeElement === open, true, `${key} restores focus to Keep Tabs`);
+    }
+    await open.click();
+    await byFocusKey(harness, "dialog:close").click();
+    assert.equal(dialog.open, false, "header close works with either dialog API path");
+    if (!nativeDialog) assert.equal(dialog.hidden, true, "header close explicitly hides the fallback content");
+    assert.equal(harness.document.activeElement === open, true);
+  }
+
+  {
+    const storageHub = createSharedStorage();
+    const requestLock = storageHub.lockManager.request.bind(storageHub.lockManager);
+    let releaseDelete;
+    storageHub.lockManager.request = (name, options, callback) => new Promise((resolve, reject) => {
+      releaseDelete = () => requestLock(name, options, callback).then(resolve, reject);
+    });
+    const harness = createHarness({ storageHub });
+    const firstId = "11111111-1111-4111-8111-111111111111";
+    const secondId = "22222222-2222-4222-8222-222222222222";
+    await harness.document.getElementById("deal-radar-button").click();
+    const pendingDelete = byFocusKey(harness, `rule:${firstId}:delete`).click();
+    await flush();
+    await byFocusKey(harness, `rule:${secondId}:edit`).click();
+    const nameInput = harness.document.getElementById("deal-radar-name");
+    nameInput.value = "Unsubmitted monitor edit";
+    nameInput.selectionStart = 12;
+    nameInput.selectionEnd = 12;
+    releaseDelete();
+    await pendingDelete;
+    assert.equal(harness.document.activeElement === nameInput, true, "an earlier deletion preserves focus in the newer editor");
+    assert.equal(nameInput.value, "Unsubmitted monitor edit", "the newer draft is retained");
+    assert.equal(nameInput.selectionStart, 12);
+    assert.equal(nameInput.selectionEnd, 12);
+    assert.equal(findElement([harness.document.body], (element) => element.className === "deal-radar-editor").hidden, false);
+    assert.equal(JSON.parse(harness.storage.get("deal-radar-v1")).rules.length, 1, "the earlier deletion still commits");
+  }
+
+  {
+    const storageHub = createSharedStorage();
+    const firstId = "11111111-1111-4111-8111-111111111111";
+    const tabA = createHarness({ storageHub });
+    const tabB = createHarness({ storageHub });
+    for (const tab of [tabA, tabB]) {
+      await tab.document.getElementById("deal-radar-button").click();
+      await byFocusKey(tab, `rule:${firstId}:edit`).click();
+    }
+    tabA.document.getElementById("deal-radar-keywords").value = "tablet";
+    tabB.document.getElementById("deal-radar-name").value = "Renamed laptops";
+    await saveButton(tabA).click();
+    await saveButton(tabB).click();
+    const savedRule = JSON.parse(storageHub.storage.get("deal-radar-v1")).rules[0];
+    assert.deepEqual(savedRule.keywords, ["tablet"], "a stale same-rule edit cannot overwrite new criteria");
+    assert.equal(savedRule.name, "Laptop deals", "a conflicted edit leaves the committed rule unchanged");
+    assert.equal(tabB.document.getElementById("deal-radar-name").value, "Renamed laptops", "the conflicting draft remains recoverable");
+    assert.equal(tabB.document.getElementById("deal-radar-validation").textContent,
+      "This rule changed in another tab. Close the editor and reopen it before saving.");
+  }
+
+  {
+    const storageHub = createSharedStorage();
+    const harness = createHarness({ storageHub });
+    await harness.document.getElementById("deal-radar-button").click();
+    await byFocusKey(harness, "rule:11111111-1111-4111-8111-111111111111:show").click();
+    harness.window.__emitWindowEvent("storage", { key: null, storageArea: {} });
+    assert.equal(harness.currentOwner(), "deal-radar", "unrelated session-storage changes cannot clear the view");
+    storageHub.storage.clear();
+    harness.window.__emitWindowEvent("storage", { key: null, storageArea: harness.window.localStorage });
+    assert.equal(harness.currentOwner(), null, "clearing localStorage in another tab clears the saved view");
+    assert.equal(getStateNote(harness).textContent, "No rules yet. Create one to filter the current deals.");
+    assert.equal(findElement([harness.document.body], (element) => element.className === "deal-radar-rule-list").children.length, 0);
+  }
+
+  {
+    const harness = createHarness({ rules: [] });
+    await harness.document.getElementById("deal-radar-button").click();
+    await byFocusKey(harness, "toolbar:new").click();
+    const nameInput = harness.document.getElementById("deal-radar-name");
+    function typeName(text) {
+      nameInput.value = typeof nameInput.maxLength === "number" && nameInput.maxLength >= 0
+        ? text.slice(0, nameInput.maxLength) : text;
+    }
+    const fortyCodePoints = "🛒".repeat(40);
+    typeName(fortyCodePoints);
+    harness.document.getElementById("deal-radar-keywords").value = "laptop";
+    await saveButton(harness).click();
+    assert.equal(JSON.parse(harness.storage.get("deal-radar-v1")).rules[0].name, fortyCodePoints,
+      "native input limits allow all 40 Unicode code points");
+    await byFocusKey(harness, "rule:33333333-3333-4333-8333-333333333333:edit").click();
+    typeName("🛒".repeat(41));
+    await saveButton(harness).click();
+    assert.equal(nameInput.value, "🛒".repeat(41), "invalid names are retained rather than silently truncated");
+    assert.equal(harness.document.getElementById("deal-radar-validation").textContent,
+      "Rule name must contain 1 to 40 characters.");
+  }
+
   {
     const storageHub = createSharedStorage();
     const requestLock = storageHub.lockManager.request.bind(storageHub.lockManager);

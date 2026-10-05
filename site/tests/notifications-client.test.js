@@ -14,7 +14,11 @@ function deferred() {
 
 function element(properties = {}) {
   const listeners = {};
+  const attributes = {};
   return Object.assign({
+    tagName: "DIV",
+    children: [],
+    parentNode: null,
     checked: false,
     disabled: false,
     hidden: false,
@@ -27,7 +31,20 @@ function element(properties = {}) {
       for (const listener of listeners[type] || []) await listener(payload);
     },
     close() {},
-    setAttribute() {},
+    setAttribute(name, value) { attributes[name] = String(value); },
+    getAttribute(name) { return Object.prototype.hasOwnProperty.call(attributes, name) ? attributes[name] : null; },
+    hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attributes, name); },
+    removeAttribute(name) { delete attributes[name]; },
+    contains(candidate) {
+      while (candidate) {
+        if (candidate === this) return true;
+        candidate = candidate.parentNode;
+      }
+      return false;
+    },
+    querySelectorAll() {
+      return this.children.filter((child) => child.tagName === "BUTTON" || child.tagName === "INPUT");
+    },
     showModal() {},
   }, properties);
 }
@@ -84,6 +101,10 @@ function createHarness(options = {}) {
   function makeSubscription(endpoint) {
     return {
       endpoint,
+      options: {
+        applicationServerKey: Uint8Array.from(endpoint === originalEndpoint
+          ? options.subscriptionApplicationServerKey || [1, 2, 3, 4] : [1, 2, 3, 4]).buffer,
+      },
       toJSON() {
         return {
           endpoint,
@@ -127,15 +148,72 @@ function createHarness(options = {}) {
     async register() { return registration; },
   };
 
-  const inputs = thresholdValues.map((value) => element({ value }));
+  const inputs = thresholdValues.map((value) => element({ value, tagName: "INPUT", tabIndex: 0 }));
   const elements = {
     "notification-settings": element(),
     "notification-settings-button": element(),
+    "notification-close": element(),
     "notification-enable": element(),
     "notification-disable": element({ hidden: true }),
     "notification-status": element(),
     "notification-platform-note": element({ hidden: true }),
   };
+  const body = element();
+  const background = element();
+  const search = element({ tagName: "INPUT", tabIndex: 0 });
+  const documentListeners = {};
+  const documentObject = {
+    body,
+    activeElement: elements["notification-settings-button"],
+    getElementById(id) { return elements[id]; },
+    querySelector(selector) { return selector === ".notification-close" ? elements["notification-close"] : null; },
+    querySelectorAll() { return inputs; },
+    addEventListener(type, listener) {
+      (documentListeners[type] || (documentListeners[type] = [])).push(listener);
+    },
+    async emit(type, event) {
+      for (const listener of documentListeners[type] || []) await listener(Object.assign({ type }, event));
+    },
+  };
+  const dialog = elements["notification-settings"];
+  body.children = [background, dialog];
+  background.parentNode = body;
+  dialog.parentNode = body;
+  background.children = [elements["notification-settings-button"], search];
+  background.children.forEach((control) => { control.parentNode = background; });
+  dialog.children = [elements["notification-close"], ...inputs,
+    elements["notification-enable"], elements["notification-disable"], elements["notification-status"],
+    elements["notification-platform-note"]];
+  dialog.children.forEach((control) => { control.parentNode = dialog; });
+  for (const id of ["notification-settings-button", "notification-close", "notification-enable", "notification-disable"]) {
+    elements[id].tagName = "BUTTON";
+    elements[id].tabIndex = 0;
+  }
+  [...Object.values(elements), ...inputs, search].forEach((control) => {
+    control.focus = function () {
+      if (control.disabled || control.hidden) return;
+      documentObject.activeElement = control;
+      (documentListeners.focusin || []).forEach((listener) => listener({ target: control }));
+    };
+  });
+  const dialogAttributes = {};
+  dialog.open = false;
+  dialog.setAttribute = (name, value) => {
+    dialogAttributes[name] = value;
+    if (name === "open") dialog.open = true;
+  };
+  dialog.removeAttribute = (name) => {
+    delete dialogAttributes[name];
+    if (name === "open") dialog.open = false;
+  };
+  dialog.hasAttribute = (name) => Object.prototype.hasOwnProperty.call(dialogAttributes, name);
+  dialog.getAttribute = (name) => dialog.hasAttribute(name) ? dialogAttributes[name] : null;
+  dialog.showModal = () => { dialog.setAttribute("open", ""); elements["notification-close"].focus(); };
+  dialog.close = () => { dialog.removeAttribute("open"); dialog.emit("close"); };
+  if (options.dialogApis === false) {
+    delete dialog.showModal;
+    delete dialog.close;
+  }
   const notification = {
     permission: options.permission || "granted",
     async requestPermission() {
@@ -169,6 +247,18 @@ function createHarness(options = {}) {
     matchMedia() { return { matches: false }; },
     navigator,
   };
+  if (options.missingApi === "Notification") delete window.Notification;
+  if (options.missingApi === "PushManager") delete window.PushManager;
+  if (options.missingApi === "serviceWorker") delete navigator.serviceWorker;
+  if (options.deniedServiceWorker) {
+    Object.defineProperty(navigator, "serviceWorker", {
+      get() {
+        const error = new Error("Service worker access denied.");
+        error.name = "SecurityError";
+        throw error;
+      },
+    });
+  }
   const localStorage = {
     getItem(key) { return storage.has(key) ? storage.get(key) : null; },
     removeItem(key) {
@@ -192,18 +282,17 @@ function createHarness(options = {}) {
   const moduleObject = { exports: {} };
 
   vm.runInNewContext(source, {
-    AbortController,
+    AbortController: options.abortController === false ? undefined : AbortController,
     Buffer,
     Error,
-    Notification: notification,
+    Notification: options.missingApi === "Notification" ? undefined : notification,
     Promise,
+    Response: options.responseApi === false ? undefined : Response,
+    TextDecoder: options.textDecoder === false ? undefined : TextDecoder,
     clearTimeout,
     setTimeout,
     Uint8Array,
-    document: {
-      getElementById(id) { return elements[id]; },
-      querySelectorAll() { return inputs; },
-    },
+    document: documentObject,
     fetch,
     localStorage,
     module: moduleObject,
@@ -213,11 +302,14 @@ function createHarness(options = {}) {
 
   return {
     calls,
+    background,
     counters,
+    document: documentObject,
     elements,
     helpers: moduleObject.exports,
     inputs,
     storage,
+    search,
     currentSubscription: () => subscriptionState.current,
     input(value) { return inputs.find((candidate) => candidate.value === value); },
     window,
@@ -886,6 +978,163 @@ async function testFailedDisableCleanupRetriesOnRefresh() {
   const intent = JSON.parse(harness.storage.get("deal-alert-notification-intent-v1"));
   assert.equal(intent.kind, "disable");
   assert.deepEqual(intent.cleanupCredentials, []);
+}
+
+function malformedDisableCleanupCandidates() {
+  return [null, "", {}, [],
+    { installationId: "", managementSecret: "secret" },
+    { installationId: "installation", managementSecret: "" },
+    { installationId: {}, managementSecret: "secret" },
+    { installationId: "installation", managementSecret: {} }];
+}
+
+function persistedDisableRecoveryStorage(cleanupCredentials) {
+  return new Map([["deal-alert-notification-intent-v1", JSON.stringify({
+    token: "persisted-disable-recovery", kind: "disable", state: "pending", createdAt: 1,
+    thresholds: [], radarRules: radarEnvelope([]), previousRadarRules: radarEnvelope(),
+    cleanupCredentials, errorCode: "", retryable: true,
+  })]]);
+}
+
+function disableRecoveryResponse(call, status = 200) {
+  // Match the service's rejection of unusable credential pairs without a DB.
+  const body = call.body;
+  if (!body || ![body.installationId, body.managementSecret].every((value) =>
+    typeof value === "string" && value.length > 0)) status = 400;
+  return new Response(JSON.stringify(status === 200 ? { ok: true }
+    : { error: "Fixture cleanup failure.", code: "invalid_installation_credentials" }), { status });
+}
+
+async function testMalformedDisableCleanupPreservesValidNeighborsAndCompletes() {
+  const valid = [
+    { installationId: "legacy-opaque-id", managementSecret: " original-secret " },
+    { installationId: "00000000-0000-0000-0000-000000000001", managementSecret: "second-secret" },
+  ];
+  const storage = persistedDisableRecoveryStorage([...malformedDisableCleanupCandidates(), ...valid]);
+  const subscriptionState = {};
+  const harness = createHarness({ storage, subscriptionState,
+    installation: Object.assign({ thresholds: ["hot"] }, valid[0]),
+    async fetch(call) { return disableRecoveryResponse(call); } });
+  await flush();
+  await flush();
+  assert.deepEqual(harness.calls.map((call) => call.body), valid, "only usable pairs are sent, without rewriting identities");
+  assert.ok(harness.calls.every((call) => call.url.endsWith("/disable")));
+  assert.equal(harness.counters.unsubscribe, 1);
+  assert.equal(harness.counters.permission + harness.counters.subscribe, 0);
+  assert.equal(harness.currentSubscription(), null);
+  assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "synced");
+  let intent = JSON.parse(storage.get("deal-alert-notification-intent-v1"));
+  assert.equal(intent.state, "complete");
+  assert.deepEqual(intent.cleanupCredentials, []);
+
+  await harness.window.DealNotifications.saveRadarRules(radarEnvelope([]), { allowPermissionPrompt: false });
+  await flush();
+  await flush();
+  assert.equal(harness.calls.length, 2, "an explicit all-off retry has no obsolete candidates left");
+  intent = JSON.parse(storage.get("deal-alert-notification-intent-v1"));
+  assert.equal(intent.state, "complete");
+  const restarted = createHarness({ storage, subscriptionState,
+    async fetch(call) { return disableRecoveryResponse(call); } });
+  await flush();
+  await flush();
+  assert.equal(restarted.calls.length, 0);
+  assert.equal(restarted.window.DealNotifications.getPublicState().syncStatus, "synced");
+  assert.equal(restarted.elements["notification-status"].textContent, "Deal Bell is off.");
+}
+
+async function testMalformedDisableCleanupRetainsValidRemoteFailuresUntilRetry() {
+  for (const failureStatus of [401, 500]) {
+    const failed = { installationId: "keep-valid-credentials", managementSecret: "keep-secret" };
+    const neighbor = { installationId: "successful-neighbor", managementSecret: "neighbor-secret" };
+    const storage = persistedDisableRecoveryStorage([...malformedDisableCleanupCandidates(), failed, neighbor]);
+    const subscriptionState = {};
+    let remoteFails = true;
+    const options = { storage, subscriptionState, async fetch(call) {
+      return disableRecoveryResponse(call, remoteFails && call.body &&
+        call.body.installationId === failed.installationId ? failureStatus : 200);
+    } };
+    const harness = createHarness(options);
+    await flush();
+    await flush();
+    assert.deepEqual(harness.calls.map((call) => call.body), [failed, neighbor]);
+    let intent = JSON.parse(storage.get("deal-alert-notification-intent-v1"));
+    assert.equal(intent.state, "error");
+    assert.deepEqual(intent.cleanupCredentials, [failed], "HTTP failures retain every usable pair");
+    assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "error");
+    assert.deepEqual(harness.window.DealNotifications.getPublicState().acknowledgedRadarRules, radarEnvelope());
+
+    await harness.window.DealNotifications.saveRadarRules(radarEnvelope([]), { allowPermissionPrompt: false });
+    await flush();
+    await flush();
+    intent = JSON.parse(storage.get("deal-alert-notification-intent-v1"));
+    assert.equal(intent.state, "error");
+    assert.deepEqual(intent.cleanupCredentials, [failed]);
+    const restarted = createHarness(options);
+    await flush();
+    await flush();
+    assert.ok(restarted.calls.length > 0);
+    assert.ok(restarted.calls.every((call) => call.url.endsWith("/disable") &&
+      call.body.installationId === failed.installationId && call.body.managementSecret === failed.managementSecret));
+    assert.equal(restarted.window.DealNotifications.getPublicState().syncStatus, "error");
+
+    remoteFails = false;
+    await restarted.window.emit("focus");
+    await flush();
+    intent = JSON.parse(storage.get("deal-alert-notification-intent-v1"));
+    assert.equal(intent.state, "complete");
+    assert.deepEqual(intent.cleanupCredentials, []);
+    assert.equal(restarted.window.DealNotifications.getPublicState().syncStatus, "synced");
+    assert.deepEqual(restarted.window.DealNotifications.getPublicState().acknowledgedRadarRules, radarEnvelope([]));
+    assert.equal(harness.counters.permission + harness.counters.subscribe +
+      restarted.counters.permission + restarted.counters.subscribe, 0);
+  }
+}
+
+async function testMalformedDisableCleanupStillRequiresLocalUnsubscribe() {
+  const valid = { installationId: "local-retry-installation", managementSecret: "local-retry-secret" };
+  const storage = persistedDisableRecoveryStorage([...malformedDisableCleanupCandidates(), valid]);
+  const subscriptionState = {};
+  let localFails = true;
+  const options = { storage, subscriptionState,
+    async unsubscribe(clear) {
+      if (localFails) throw new Error("Fixture local unsubscribe failure.");
+      return clear();
+    },
+    async fetch(call) { return disableRecoveryResponse(call); },
+  };
+  const harness = createHarness(options);
+  await flush();
+  await flush();
+  assert.deepEqual(harness.calls.map((call) => call.body), [valid]);
+  let intent = JSON.parse(storage.get("deal-alert-notification-intent-v1"));
+  assert.equal(intent.state, "error");
+  assert.deepEqual(intent.cleanupCredentials, [], "successful remote cleanup is not repeated");
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "error");
+  assert.ok(harness.currentSubscription());
+  assert.equal(harness.elements["notification-disable"].hidden, false, "the remaining local subscription retains the off switch");
+
+  await harness.window.DealNotifications.saveRadarRules(radarEnvelope([]), { allowPermissionPrompt: false });
+  await flush();
+  await flush();
+  assert.equal(harness.calls.length, 1);
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "error");
+  const restarted = createHarness(options);
+  await flush();
+  await flush();
+  assert.equal(restarted.calls.length, 0);
+  assert.equal(restarted.window.DealNotifications.getPublicState().syncStatus, "error");
+
+  localFails = false;
+  await restarted.window.emit("focus");
+  await flush();
+  intent = JSON.parse(storage.get("deal-alert-notification-intent-v1"));
+  assert.equal(intent.state, "complete");
+  assert.deepEqual(intent.cleanupCredentials, []);
+  assert.equal(restarted.currentSubscription(), null);
+  assert.equal(restarted.window.DealNotifications.getPublicState().syncStatus, "synced");
+  assert.equal(harness.counters.permission + harness.counters.subscribe +
+    restarted.counters.permission + restarted.counters.subscribe, 0);
 }
 
 async function testTimedOutReconciliationReleasesNextSave() {
@@ -1698,7 +1947,560 @@ async function testMemoryOnlyEnrollmentIsRevokedWhenItsSuccessorCannotPersist() 
   assert.ok(harness.calls.some((call) => call.url.endsWith("/disable") && call.body.managementSecret === "issued-secret"));
 }
 
+async function testChangedVapidKeyRotatesExistingSubscription() {
+  const harness = createHarness({
+    installation: {
+      installationId: "existing-installation",
+      managementSecret: "existing-secret",
+      thresholds: ["hot"],
+      validatedAt: Date.now(),
+    },
+    subscriptionApplicationServerKey: [9, 9, 9, 9],
+  });
+  await flush();
+  assert.equal(harness.counters.unsubscribe, 1, "a subscription tied to the previous VAPID key is replaced");
+  assert.equal(harness.counters.subscribe, 1);
+  assert.equal(harness.calls.length, 1);
+  assert.equal(harness.calls[0].body.installationId, "existing-installation");
+  assert.equal(harness.calls[0].body.subscription.endpoint, "https://push.test/replacement-1");
+  assert.equal(harness.elements["notification-status"].textContent, "Deal Bell is on for this device.");
+
+  await harness.elements["notification-enable"].emit("click");
+  await flush();
+  assert.equal(harness.counters.subscribe, 1, "saving a subscription with the current key does not rotate again");
+  assertSavedInstallation(harness.storage, {
+    installationId: "existing-installation",
+    managementSecret: "existing-secret",
+    thresholds: ["hot"],
+    endpoint: "https://push.test/replacement-1",
+  });
+}
+
+async function testChangedVapidKeyRotatesOnExplicitEnable() {
+  const harness = createHarness({ subscriptionApplicationServerKey: [9, 9, 9, 9] });
+  await flush();
+  harness.input("hot").checked = true;
+  await harness.elements["notification-enable"].emit("click");
+  await flush();
+  assert.equal(harness.counters.unsubscribe, 1);
+  assert.equal(harness.counters.subscribe, 1);
+  assert.equal(harness.calls[0].body.subscription.endpoint, "https://push.test/replacement-1");
+}
+
+async function testChangedVapidKeyResumesFailedPreferences() {
+  const storage = new Map([["deal-alert-notification-intent-v1", JSON.stringify({
+    token: "retry-vapid-preferences", kind: "enable", state: "error", createdAt: Date.now() - 6 * 60 * 1000,
+    thresholds: ["blazing"], radarRules: radarEnvelope(), retryable: true, enrollmentAuthorized: true,
+  })]]);
+  const harness = createHarness({
+    storage,
+    installation: { installationId: "existing-installation", managementSecret: "existing-secret", thresholds: ["hot"], validatedAt: Date.now() },
+    subscriptionApplicationServerKey: [9, 9, 9, 9],
+    async fetch(call, number) {
+      if (number === 1) return response(503, { error: "Temporarily unavailable." });
+      return call.url.endsWith("/disable") ? response(200, { ok: true })
+        : response(200, { installationId: "existing-installation", managementSecret: null });
+    },
+  });
+  await flush();
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "error");
+  assert.equal(harness.elements["notification-disable"].hidden, false, "the off switch remains available after rotation fails to sync");
+  await harness.window.emit("focus");
+  await flush();
+  assert.equal(harness.calls.length, 2);
+  assert.equal(harness.counters.unsubscribe, 1);
+  assert.equal(harness.counters.subscribe, 1);
+  assert.ok(harness.calls.every((call) => call.body.installationId === "existing-installation"));
+  assertSavedInstallation(harness.storage, { installationId: "existing-installation", managementSecret: "existing-secret",
+    thresholds: ["blazing"], radarRules: radarEnvelope(), endpoint: "https://push.test/replacement-1" });
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "synced");
+  await harness.elements["notification-disable"].emit("click");
+  await flush();
+  assert.equal(harness.currentSubscription(), null);
+  assert.equal(harness.calls[2].body.installationId, "existing-installation");
+  assert.equal(harness.calls[2].body.managementSecret, "existing-secret");
+}
+
+async function testTimeoutWithoutAbortControllerReleasesSave() {
+  for (const hungBody of [false, true]) {
+    const harness = createHarness({
+      abortController: false,
+      apiTimeoutMs: 5,
+      hasSubscription: false,
+      async fetch(_call, number) {
+        if (number > 1) return response(200, { installationId: "retry-installation", managementSecret: "retry-secret" });
+        if (!hungBody) return await new Promise(() => {});
+        return { ok: true, status: 200, json() { return new Promise(() => {}); } };
+      },
+    });
+    await flush();
+    harness.input("hot").checked = true;
+    await harness.elements["notification-enable"].emit("click");
+    await flush();
+    assert.equal(harness.elements["notification-enable"].disabled, false);
+    assert.equal(harness.window.DealNotifications.getPublicState().busy, false);
+    assert.equal(harness.window.DealNotifications.getPublicState().errorCode, "timeout");
+    assert.match(harness.elements["notification-status"].textContent, /timed out/);
+    await harness.elements["notification-enable"].emit("click");
+    await flush();
+    assert.equal(harness.calls.length, 2, "the timed-out request releases the notification lock for retry");
+    assert.equal(harness.elements["notification-status"].textContent, "Deal Bell is on for 1 heat level.");
+  }
+}
+
+function streamedResponse(text, options = {}) {
+  const bytes = Buffer.from(text);
+  const state = { reads: 0, cancels: 0, released: 0, jsonCalls: 0 };
+  const chunks = options.chunks || [bytes.subarray(0, 19), bytes.subarray(19)];
+  const cancel = () => {
+    state.cancels += 1;
+    if (options.cancel === "throw") throw new Error("cancel failed");
+    if (options.cancel === "pending") return new Promise(() => {});
+    return options.cancel === "rejected" ? Promise.reject(new Error("cancel failed")) : Promise.resolve();
+  };
+  const reader = {
+    async read() {
+      const index = state.reads++;
+      if (index < chunks.length) return { done: false, value: chunks[index] };
+      if (options.hang) return await new Promise(() => {});
+      return { done: true };
+    },
+    cancel,
+    releaseLock() { state.released += 1; },
+  };
+  return { state, response: {
+    ok: (options.status || 200) < 400, status: options.status || 200,
+    body: { getReader() { return reader; }, cancel },
+    async json() { state.jsonCalls += 1; return await new Promise(() => {}); },
+  } };
+}
+
+async function testStreamTimeoutCancelsWithoutHoldingRetry() {
+  for (const cancel of ["resolved", "rejected", "pending", "throw"]) {
+    const stalled = streamedResponse('{"installationId":', { hang: true, cancel });
+    const harness = createHarness({ abortController: false, apiTimeoutMs: 5, hasSubscription: false,
+      async fetch(_call, number) {
+        return number === 1 ? stalled.response : response(200, { installationId: "retry", managementSecret: "secret" });
+      },
+    });
+    await flush();
+    harness.input("hot").checked = true;
+    await harness.elements["notification-enable"].emit("click");
+    await flush();
+    assert.equal(stalled.state.cancels, 1, `${cancel} cancellation cannot leave the captured stream running`);
+    assert.equal(stalled.state.jsonCalls, 0, "streamed responses never lock their body through json()");
+    assert.equal(harness.window.DealNotifications.getPublicState().errorCode, "timeout");
+    assert.equal(harness.elements["notification-enable"].disabled, false);
+    assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
+    await harness.elements["notification-enable"].emit("click");
+    assert.equal(harness.calls.length, 2);
+    assert.equal(harness.window.DealNotifications.getPublicState().enrolled, true);
+  }
+}
+
+async function testLateResponseIsCancelledWithoutAcceptingCredentials() {
+  const headers = deferred();
+  const late = streamedResponse('{"installationId":"late","managementSecret":"secret"}');
+  const harness = createHarness({ abortController: false, apiTimeoutMs: 5, hasSubscription: false,
+    async fetch(_call, number) {
+      return number === 1 ? await headers.promise : response(200, { installationId: "retry", managementSecret: "secret" });
+    },
+  });
+  await flush();
+  harness.input("hot").checked = true;
+  await harness.elements["notification-enable"].emit("click");
+  headers.resolve(late.response);
+  await flush();
+  assert.equal(late.state.cancels, 1, "headers arriving after the deadline close the unused body");
+  assert.equal(late.state.reads, 0);
+  assert.equal(late.state.jsonCalls, 0);
+  assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
+  await harness.elements["notification-enable"].emit("click");
+  assert.equal(harness.window.DealNotifications.getPublicState().enrolled, true);
+}
+
+async function testResponseByteLimitAndDecoderCompatibility() {
+  const base = JSON.stringify({ installationId: "Café 🛒", managementSecret: "secret", padding: "" });
+  const exact = JSON.stringify({ installationId: "Café 🛒", managementSecret: "secret",
+    padding: "x".repeat(32 * 1024 - Buffer.byteLength(base)) });
+  assert.equal(Buffer.byteLength(exact), 32 * 1024);
+  for (const capabilities of [{}, { textDecoder: false }, { textDecoder: false, responseApi: false }]) {
+    for (const oversized of [false, true]) {
+      const text = oversized ? exact + " " : exact;
+      const streamed = streamedResponse(text, { chunks: Array.from(Buffer.from(text), (byte) => Uint8Array.of(byte)) });
+      if (capabilities.responseApi === false) streamed.response.text = async () => text;
+      const harness = createHarness(Object.assign({ hasSubscription: false,
+        async fetch() { return streamed.response; },
+      }, capabilities));
+      await flush();
+      harness.input("hot").checked = true;
+      await harness.elements["notification-enable"].emit("click");
+      if (oversized) {
+        const publicState = harness.window.DealNotifications.getPublicState();
+        assert.equal(publicState.errorCode, "response_too_large");
+        assert.equal(JSON.parse(harness.storage.get("deal-alert-notification-intent-v1")).retryable, true);
+        assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
+        if (capabilities.responseApi !== false) assert.equal(streamed.state.cancels, 1);
+      } else {
+        assert.equal(harness.window.DealNotifications.getPublicState().enrolled, true);
+        assert.equal(JSON.parse(harness.storage.get("deal-alert-installation-v1")).installationId, "Café 🛒");
+      }
+      assert.equal(harness.elements["notification-enable"].disabled, false);
+    }
+  }
+  const oversized = streamedResponse("x".repeat(32 * 1024 + 1), { status: 503 });
+  const harness = createHarness({ hasSubscription: false, async fetch() { return oversized.response; } });
+  await flush();
+  harness.input("hot").checked = true;
+  await harness.elements["notification-enable"].emit("click");
+  assert.match(harness.elements["notification-status"].textContent, /Notification service request failed/);
+  assert.equal(oversized.state.cancels, 1);
+}
+
+async function testOversizedDisableRetainsRemoteCleanupUntilRetry() {
+  let allowValidReply = false;
+  const harness = createHarness({
+    installation: { installationId: "cached", managementSecret: "secret", thresholds: ["hot"], validatedAt: Date.now() },
+    async fetch() { return allowValidReply ? response(200, { ok: true }) : streamedResponse("x".repeat(32 * 1024 + 1)).response; },
+  });
+  await flush();
+  await harness.elements["notification-disable"].emit("click");
+  await flush();
+  let intent = JSON.parse(harness.storage.get("deal-alert-notification-intent-v1"));
+  assert.equal(intent.state, "error");
+  assert.equal(intent.errorCode, "response_too_large");
+  assert.deepEqual(intent.cleanupCredentials, [{ installationId: "cached", managementSecret: "secret" }]);
+  assert.equal(harness.currentSubscription(), null, "local unsubscribe remains immediate despite a bad remote reply");
+  assert.equal(harness.window.DealNotifications.getPublicState().busy, false);
+  const failedCalls = harness.calls.length;
+  allowValidReply = true;
+  await harness.window.emit("focus");
+  await flush();
+  intent = JSON.parse(harness.storage.get("deal-alert-notification-intent-v1"));
+  assert.equal(intent.state, "complete");
+  assert.deepEqual(intent.cleanupCredentials, []);
+  assert.ok(harness.calls.length > failedCalls);
+}
+
+async function testMalformedRepliesRemainStableAndRetryable() {
+  for (const body of [null, [], { error: { toString: 1 } }, { error: "Retry later.", code: { toString: 1 } }]) {
+    const harness = createHarness({ hasSubscription: false,
+      async fetch(_call, number) {
+        return number === 1 ? new Response(JSON.stringify(body), { status: 503 })
+          : response(200, { installationId: "retry", managementSecret: "secret" });
+      },
+    });
+    await flush();
+    harness.input("hot").checked = true;
+    await harness.elements["notification-enable"].emit("click");
+    const intent = JSON.parse(harness.storage.get("deal-alert-notification-intent-v1"));
+    assert.equal(intent.state, "error");
+    assert.equal(intent.errorCode, "sync_failed");
+    assert.equal(intent.retryable, true);
+    assert.equal(harness.window.DealNotifications.getPublicState().busy, false);
+    assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
+    assert.equal(harness.elements["notification-status"].textContent,
+      typeof body?.error === "string" ? body.error : "Notification service request failed.");
+    await harness.elements["notification-enable"].emit("click");
+    assert.equal(harness.window.DealNotifications.getPublicState().enrolled, true);
+  }
+}
+
+async function testMalformedEnrollmentCredentialsNeverCommitAndCanRetry() {
+  for (const field of ["installationId", "managementSecret"]) {
+    for (const value of [{ toString: 1 }, [], 1, 0, true, false, "", null, undefined]) {
+      const malformed = { installationId: "issued-id", managementSecret: "issued-secret", [field]: value };
+      const harness = createHarness({ hasSubscription: false,
+        async fetch(_call, number) {
+          return new Response(JSON.stringify(number === 1 ? malformed :
+            { installationId: "retry-id", managementSecret: "retry-secret" }), { status: 200 });
+        },
+      });
+      await flush();
+      harness.input("hot").checked = true;
+      await harness.elements["notification-enable"].emit("click");
+      const failed = JSON.parse(harness.storage.get("deal-alert-notification-intent-v1"));
+      assert.equal(failed.state, "error", `${field} ${JSON.stringify(value)} cannot complete enrollment`);
+      assert.equal(failed.retryable, true);
+      assert.equal(harness.window.DealNotifications.getPublicState().enrolled, false);
+      assert.equal(harness.window.DealNotifications.getPublicState().busy, false);
+      assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
+      assert.equal(harness.storage.has("deal-alert-installation-provisional-v1"), false);
+      await harness.elements["notification-enable"].emit("click");
+      assert.equal(harness.calls.length, 2);
+      assert.equal(harness.calls[1].body.installationId, null);
+      assert.equal(harness.calls[1].body.managementSecret, null);
+      assert.equal(harness.counters.subscribe, 1, "retry reuses the already authorized local subscription");
+      assert.equal(harness.counters.permission, 0);
+      assert.equal(harness.window.DealNotifications.getPublicState().enrolled, true);
+      assert.equal(JSON.parse(harness.storage.get("deal-alert-installation-v1")).installationId, "retry-id");
+      assert.equal(JSON.parse(harness.storage.get("deal-alert-notification-intent-v1")).state, "complete");
+    }
+  }
+}
+
+async function testMalformedReconciliationCredentialsPreserveLastValidInstallation() {
+  for (const explicitSave of [false, true]) {
+    for (const field of ["installationId", "managementSecret"]) {
+      const values = [{ toString: 1 }, [], 1, 0, true, false, ""];
+      if (field === "installationId") values.push(null, undefined);
+      for (const value of values) {
+        const malformed = { installationId: "existing-id", managementSecret: null, [field]: value };
+        const harness = createHarness({
+          installation: { installationId: "existing-id", managementSecret: "existing-secret", thresholds: ["hot"],
+            validatedAt: explicitSave ? Date.now() : 0 },
+          async fetch(_call, number) {
+            return new Response(JSON.stringify(number === 1 ? malformed :
+              { installationId: "existing-id", managementSecret: null }), { status: 200 });
+          },
+        });
+        const before = harness.storage.get("deal-alert-installation-v1");
+        await flush();
+        await flush();
+        if (explicitSave) await harness.elements["notification-enable"].emit("click");
+        assert.equal(harness.calls.length, 1);
+        assert.equal(harness.storage.get("deal-alert-installation-v1"), before, `${field} cannot replace acknowledged credentials`);
+        assert.equal(harness.storage.has("deal-alert-installation-provisional-v1"), false);
+        if (explicitSave) {
+          const failed = JSON.parse(harness.storage.get("deal-alert-notification-intent-v1"));
+          assert.equal(failed.state, "error");
+          assert.equal(failed.retryable, true);
+          await harness.elements["notification-enable"].emit("click");
+        } else {
+          assert.equal(harness.storage.has("deal-alert-notification-intent-v1"), false);
+          assert.match(harness.elements["notification-status"].textContent, /could not be synced/);
+          await harness.elements["notification-settings-button"].emit("click");
+        }
+        await flush();
+        await flush();
+        assert.equal(harness.calls.length, 2);
+        const recovered = JSON.parse(harness.storage.get("deal-alert-installation-v1"));
+        assert.equal(recovered.installationId, "existing-id");
+        assert.equal(recovered.managementSecret, "existing-secret");
+        assert.equal(harness.counters.permission, 0);
+        assert.equal(harness.counters.subscribe, 0);
+        assert.equal(harness.counters.unsubscribe, 0);
+      }
+    }
+  }
+}
+
+async function testAuthenticatedCredentialHandoffsReuseOnlyAbsentOrNullSecrets() {
+  for (const explicitSave of [false, true]) {
+    for (const includeSecret of [false, true]) {
+      const harness = createHarness({
+        installation: { installationId: "ordinary-non-uuid-id", managementSecret: "existing-secret",
+          thresholds: ["hot"], validatedAt: explicitSave ? Date.now() : 0 },
+        async fetch() {
+          const body = { installationId: "ordinary-non-uuid-id" };
+          if (includeSecret) body.managementSecret = null;
+          return new Response(JSON.stringify(body), { status: 200 });
+        },
+      });
+      await flush();
+      if (explicitSave) await harness.elements["notification-enable"].emit("click");
+      await flush();
+      assert.equal(harness.calls.length, 1);
+      const saved = JSON.parse(harness.storage.get("deal-alert-installation-v1"));
+      assert.equal(saved.installationId, "ordinary-non-uuid-id", "credential type checks do not tighten UUID spelling");
+      assert.equal(saved.managementSecret, "existing-secret");
+      assert.equal(harness.window.DealNotifications.getPublicState().enrolled, true);
+      assert.equal(harness.counters.permission, 0);
+    }
+  }
+}
+
+async function testMalformedCachedCredentialsStayUntrustedUntilExplicitRecovery() {
+  for (const key of ["deal-alert-installation-v1", "deal-alert-installation-provisional-v1"]) {
+    for (const field of ["installationId", "managementSecret"]) {
+      for (const value of [{ toString: 1 }, [], 1, true, false, "", null, undefined]) {
+        const storage = new Map();
+        const cached = JSON.stringify({ installationId: "cached-id", managementSecret: "cached-secret",
+          thresholds: ["hot"], endpoint: "https://push.test/original", [field]: value });
+        storage.set(key, cached);
+        const harness = createHarness({ storage, async fetch(_call, number) {
+          return new Response(JSON.stringify(number === 1 ?
+            { error: "Endpoint already registered.", code: "endpoint_in_use" } :
+            { installationId: "recovered-id", managementSecret: "recovered-secret" }), { status: number === 1 ? 409 : 200 });
+        } });
+        await flush();
+        await flush();
+        assert.equal(harness.calls.length, 0, `${key} ${field} cannot trigger background requests`);
+        assert.equal(harness.counters.permission, 0);
+        assert.equal(harness.counters.subscribe, 0);
+        assert.equal(harness.counters.unsubscribe, 0);
+        assert.equal(storage.get(key), cached, "reading malformed credentials does not delete or rewrite storage");
+        assert.equal(harness.window.DealNotifications.getPublicState().enrolled, false);
+        harness.input("hot").checked = true;
+        await harness.elements["notification-enable"].emit("click");
+        await flush();
+        assert.equal(harness.calls.length, 2, "explicit enrollment retains orphaned endpoint recovery");
+        assert.ok(harness.calls.every((call) => call.body.installationId === null && call.body.managementSecret === null));
+        assert.equal(harness.counters.unsubscribe, 1);
+        assert.equal(harness.counters.subscribe, 1);
+        assert.equal(harness.counters.permission, 0);
+        assert.equal(JSON.parse(storage.get("deal-alert-installation-v1")).installationId, "recovered-id");
+        assert.equal(harness.window.DealNotifications.getPublicState().enrolled, true);
+      }
+    }
+  }
+}
+
+async function testNotificationDialogClosePaths() {
+  for (const nativeDialog of [false, true]) {
+    const harness = createHarness({ hasSubscription: false, dialogApis: nativeDialog });
+    const dialog = harness.elements["notification-settings"];
+    const opener = harness.elements["notification-settings-button"];
+    const close = harness.elements["notification-close"];
+    await flush();
+    if (!nativeDialog) assert.equal(dialog.hidden, true, "unsupported dialogs start hidden");
+    for (const action of ["header", "backdrop", "escape"]) {
+      opener.focus();
+      await opener.emit("click");
+      await flush();
+      assert.equal(dialog.open, true);
+      assert.equal(dialog.hidden, false);
+      assert.strictEqual(harness.document.activeElement, close, "opening focuses the close control");
+      let prevented = false;
+      const event = { preventDefault() { prevented = true; } };
+      if (action === "header") {
+        await close.emit("click", event);
+        assert.equal(prevented, true, "header closing does not submit its form");
+      } else if (action === "backdrop") {
+        await dialog.emit("click");
+      } else if (nativeDialog) {
+        await dialog.emit("keydown", { key: "Escape", ...event });
+        assert.equal(prevented, false, "native Escape retains the browser default");
+        dialog.close();
+      } else {
+        await dialog.emit("keydown", { key: "Escape", ...event });
+        assert.equal(prevented, true, "fallback Escape closes without a second default action");
+      }
+      assert.equal(dialog.open, false, `${action} closes the dialog`);
+      if (!nativeDialog) assert.equal(dialog.hidden, true, `${action} hides the fallback panel`);
+      assert.strictEqual(harness.document.activeElement, opener, `${action} returns focus to the opener`);
+    }
+  }
+}
+
+async function testFallbackModalContainsFocusAndBackgroundActions() {
+  for (const options of [
+    { hasSubscription: false },
+    { hasSubscription: false, missingApi: "Notification" },
+    { installation: { installationId: "saved", managementSecret: "secret", thresholds: ["hot"], validatedAt: Date.now() } },
+  ]) {
+    const harness = createHarness(Object.assign({ dialogApis: false }, options));
+    const dialog = harness.elements["notification-settings"];
+    const opener = harness.elements["notification-settings-button"];
+    const close = harness.elements["notification-close"];
+    harness.background.setAttribute("aria-hidden", "false");
+    harness.background.setAttribute("inert", "existing-value");
+    await opener.emit("click");
+    await flush();
+    const usable = () => dialog.querySelectorAll().filter((control) => !control.disabled && !control.hidden);
+    const last = usable().at(-1);
+    let prevented = false;
+    await dialog.emit("keydown", { key: "Tab", shiftKey: true, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true, "reverse Tab wraps within the fallback settings");
+    assert.strictEqual(harness.document.activeElement, last);
+    await dialog.emit("keydown", { key: "Tab", preventDefault() {} });
+    assert.strictEqual(harness.document.activeElement, close, "forward Tab wraps at the last enabled control");
+    assert.equal(dialog.getAttribute("aria-modal"), "true");
+    assert.equal(harness.background.getAttribute("aria-hidden"), "true");
+    harness.search.focus();
+    assert.strictEqual(harness.document.activeElement, close, "programmatic background focus is contained");
+    if (last !== close) {
+      last.disabled = true;
+      close.focus();
+      await dialog.emit("keydown", { key: "Tab", shiftKey: true, preventDefault() {} });
+      assert.strictEqual(harness.document.activeElement, usable().at(-1), "disabled controls are excluded dynamically");
+      last.disabled = false;
+    }
+    let consumed = 0;
+    const event = { target: harness.search, preventDefault() { consumed += 1; }, stopPropagation() { consumed += 1; } };
+    await harness.document.emit("pointerdown", event);
+    assert.equal(dialog.open, true, "pointerdown keeps the guard active through the eventual click");
+    await harness.document.emit("click", event);
+    assert.equal(consumed, 4, "the background pointer and click cannot activate the core control");
+    assert.equal(dialog.open, false);
+    assert.strictEqual(harness.document.activeElement, opener);
+    assert.equal(harness.background.getAttribute("aria-hidden"), "false", "the previous accessibility state is restored exactly");
+    assert.equal(harness.background.getAttribute("inert"), "existing-value");
+    assert.equal(dialog.getAttribute("aria-modal"), null);
+  }
+  const native = createHarness({ hasSubscription: false });
+  await native.elements["notification-settings-button"].emit("click");
+  let prevented = false;
+  await native.elements["notification-settings"].emit("keydown", { key: "Tab", shiftKey: true, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, "native keyboard modality remains with the browser");
+  assert.equal(native.background.getAttribute("inert"), null);
+  assert.equal(native.background.getAttribute("aria-hidden"), null);
+}
+
+async function testUnsupportedCapabilitiesDisableEnrollmentButPreserveCleanup() {
+  for (const missingApi of ["Notification", "PushManager", "serviceWorker", "denied serviceWorker"]) {
+    const harness = createHarness({
+      hasSubscription: false, missingApi, deniedServiceWorker: missingApi === "denied serviceWorker",
+    });
+    await flush();
+    assert.equal(harness.window.DealNotifications.getPublicState().supported, false);
+    assert.equal(harness.elements["notification-enable"].disabled, true, `${missingApi} disables enrollment`);
+    assert.ok(harness.inputs.every((input) => input.disabled), "unavailable heat controls are disabled");
+    assert.equal(harness.elements["notification-status"].textContent, "This browser does not support Web Push notifications.", `${missingApi} explains why enrollment is unavailable`);
+    harness.input("hot").checked = true;
+    await harness.elements["notification-enable"].emit("click");
+    assert.equal(harness.storage.has("deal-alert-notification-intent-v1"), false, "programmatic enrollment cannot persist an unsupported intent");
+    assert.equal(harness.calls.length, 0);
+    assert.equal(harness.counters.permission, 0);
+    const unsupportedSave = await harness.window.DealNotifications.saveRadarRules(
+      radarEnvelope(), { allowPermissionPrompt: true },
+    );
+    assert.equal(unsupportedSave.supported, false);
+    assert.equal(harness.storage.has("deal-alert-notification-intent-v1"), false, "the public adapter cannot persist unsupported enrollment");
+    assert.equal(harness.calls.length, 0);
+
+    const cached = createHarness({
+      missingApi,
+      deniedServiceWorker: missingApi === "denied serviceWorker",
+      installation: {
+        installationId: "cached-installation", managementSecret: "cached-secret",
+        thresholds: ["hot"], validatedAt: Date.now(),
+      },
+    });
+    await flush();
+    assert.equal(cached.elements["notification-disable"].hidden, false, "cached credentials retain the off switch");
+    assert.equal(cached.elements["notification-disable"].disabled, false);
+    await cached.elements["notification-disable"].emit("click");
+    await flush();
+    assert.equal(cached.calls.length, 1);
+    assert.ok(cached.calls[0].url.endsWith("/disable"));
+    assert.equal(cached.calls[0].body.installationId, "cached-installation");
+    assert.equal(cached.storage.has("deal-alert-installation-v1"), false);
+    assert.equal(cached.elements["notification-enable"].disabled, true, "cleanup does not re-enable unsupported enrollment");
+    assert.ok(cached.inputs.every((input) => input.disabled));
+  }
+}
+
 (async function run() {
+  await runTest("malformed Disable cleanup preserves valid neighbors", testMalformedDisableCleanupPreservesValidNeighborsAndCompletes);
+  await runTest("malformed Disable cleanup retains valid remote retries", testMalformedDisableCleanupRetainsValidRemoteFailuresUntilRetry);
+  await runTest("malformed Disable cleanup preserves local unsubscribe gating", testMalformedDisableCleanupStillRequiresLocalUnsubscribe);
+  await runTest("malformed enrollment credentials stay retryable", testMalformedEnrollmentCredentialsNeverCommitAndCanRetry);
+  await runTest("malformed reconciliation credentials preserve acknowledged state", testMalformedReconciliationCredentialsPreserveLastValidInstallation);
+  await runTest("authenticated absent and null secret reuse", testAuthenticatedCredentialHandoffsReuseOnlyAbsentOrNullSecrets);
+  await runTest("malformed cached credentials require explicit recovery", testMalformedCachedCredentialsStayUntrustedUntilExplicitRecovery);
+  await runTest("notification stream timeout cancels without blocking retry", testStreamTimeoutCancelsWithoutHoldingRetry);
+  await runTest("late notification responses are cancelled", testLateResponseIsCancelledWithoutAcceptingCredentials);
+  await runTest("notification response byte and decoder boundaries", testResponseByteLimitAndDecoderCompatibility);
+  await runTest("oversized Disable retains cleanup until retry", testOversizedDisableRetainsRemoteCleanupUntilRetry);
+  await runTest("malformed notification replies remain retryable", testMalformedRepliesRemainStableAndRetryable);
+  await runTest("fallback notification modal contains focus and background actions", testFallbackModalContainsFocusAndBackgroundActions);
+  await runTest("unsupported notification capabilities preserve credential cleanup", testUnsupportedCapabilitiesDisableEnrollmentButPreserveCleanup);
+  await runTest("notification dialog native and fallback close paths", testNotificationDialogClosePaths);
+  await runTest("BUG-008 VAPID key rotation during reconciliation", testChangedVapidKeyRotatesExistingSubscription);
+  await runTest("BUG-008 VAPID key rotation during Enable", testChangedVapidKeyRotatesOnExplicitEnable);
+  await runTest("BUG-008 VAPID rotation resumes failed preferences", testChangedVapidKeyResumesFailedPreferences);
+  await runTest("BUG-009 timeout without AbortController", testTimeoutWithoutAbortControllerReleasesSave);
   await runTest("BUG-006 memory-only successor compensation", testMemoryOnlyEnrollmentIsRevokedWhenItsSuccessorCannotPersist);
   await runTest("BUG-006 enrollment storage compensation", testEnrollmentStorageFailureCompensates);
   await runTest("BUG-006 enrollment cleanup survives blocked storage", testEnrollmentStorageFailureRetainsCleanup);

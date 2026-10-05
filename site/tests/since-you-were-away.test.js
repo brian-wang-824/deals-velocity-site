@@ -157,6 +157,25 @@ function testCalendarExactUtcValidation() {
   );
 }
 
+function testBaselineYearBoundsRejectZeroAndPreserveLegalCalendars() {
+  const valid = compactSnapshot(snapshot(VERSION_A, BASELINE_TIME, [deal("x", 1, "hot")]), NOW_MS);
+  for (const field of ["scrapedAt", "acknowledgedAt"]) {
+    for (const timestamp of ["0000-01-01T00:00:00Z", "0000-02-29T23:59:59.123456789Z"]) {
+      assert.strictEqual(validateBaselineRecord({ ...valid, [field]: timestamp }), null,
+        `${field} cannot use astronomical year zero`);
+    }
+    for (const timestamp of ["0001-01-01T00:00:00.000000001Z", "2000-02-29T12:00:00Z",
+      "2024-02-29T23:59:59.123456789Z", "9999-12-31T23:59:59.999999999Z"]) {
+      const candidate = { ...valid, [field]: timestamp };
+      assert.deepStrictEqual(validateBaselineRecord(candidate), candidate,
+        `${field} retains valid supported years, leap dates and exact fractions`);
+    }
+  }
+  assert.throws(() => compactSnapshot(
+    snapshot(VERSION_A, "0000-02-29T23:59:59.123456789Z", [deal("x", 1, "hot")]), NOW_MS,
+  ), /timestamp/i, "an invalid year cannot create an incoming scrape baseline");
+}
+
 function testSubMillisecondSnapshotOrdering() {
   const earlier = compactSnapshot(
     snapshot(VERSION_A, "2026-08-09T17:55:00.123456788Z", [deal("x", 1, null)]),
@@ -646,13 +665,15 @@ async function testControllerVisibilityViewsAndDismissal() {
   );
 
   documentObject.setVisibility("hidden");
+  await controller.whenIdle();
+  const acknowledgementCountAtDeparture = storage.calls.length;
   app.emitSnapshot(fixtures.hiddenIntermediate);
   app.emitSnapshot(fixtures.hiddenLatest);
-  assert.strictEqual(storage.calls.length, 2, "hidden snapshots do not acknowledge storage");
+  assert.strictEqual(storage.calls.length, acknowledgementCountAtDeparture, "hidden snapshots do not acknowledge storage");
   documentObject.setVisibility("visible");
   await controller.whenIdle();
-  assert.strictEqual(storage.calls.length, 3, "visibility return acknowledges only the latest hidden snapshot once");
-  assert.strictEqual(storage.calls[2].snapshot.version, VERSION_E);
+  assert.strictEqual(storage.calls.length, acknowledgementCountAtDeparture + 1, "visibility return acknowledges only the latest hidden snapshot once");
+  assert.strictEqual(storage.calls[acknowledgementCountAtDeparture].snapshot.version, VERSION_E);
   assert.deepStrictEqual(app.viewCalls.at(-1), {
     ownerId: "since-away",
     ids: ["return-new"],
@@ -845,6 +866,69 @@ async function testSuspendedPollingCatchUpAfterVisibilityReturn() {
     "a later publication created after return remains an ordinary visible poll");
   assert.equal(controller.getBriefing(), null);
   assert.equal(storage.getRecord().publication, "f".repeat(64));
+}
+
+async function testUnchangedVisibleVisitRefreshesAtDeparture() {
+  const fixtures = fixtureSnapshots();
+  const day0 = Date.parse("2026-08-01T12:00:00.000Z");
+  let clock = day0;
+  const documentObject = new FakeDocument("visible");
+  const storage = createMemoryStorage();
+  const app = createFakeApp(fixtures.baseline);
+  const controller = createSinceAwayController({ app, document: documentObject, storage, now: () => clock });
+  await controller.whenIdle();
+  documentObject.setVisibility("hidden");
+  clock = day0 + 48 * HOUR_MS;
+  documentObject.setVisibility("visible");
+  await controller.whenIdle();
+  assert.equal(controller.view.element.hidden, true, "returning to an unchanged count creates no briefing");
+  documentObject.setVisibility("hidden");
+  clock = day0 + 96 * HOUR_MS;
+  await controller.whenIdle();
+  assert.equal(storage.getRecord().acknowledgedAt, new Date(day0 + 48 * HOUR_MS).toISOString(),
+    "departure refreshes the last visible count with its event time rather than delayed queue time");
+  app.emitSnapshot(fixtures.initial);
+  documentObject.setVisibility("visible");
+  await controller.whenIdle();
+  assert.equal(controller.view.element.hidden, false, "a recent unchanged visit keeps the next catch-up eligible");
+  assert.deepEqual(controller.getBriefing().newIds, ["new-b"]);
+}
+
+async function testVisibilityReturnCutoffPreservesSubMillisecondPrecision() {
+  for (const [publicationTime, shouldShowBriefing] of [
+    ["2026-08-09T18:00:00.000000000Z", true],
+    ["2026-08-09T17:59:59.999999999Z", true],
+    ["2026-08-09T18:00:00.000000001Z", false],
+    ["2026-08-09T18:00:00.000001000Z", false],
+  ]) {
+    const returnedAt = Date.parse("2026-08-09T18:00:00.000Z");
+    const documentObject = new FakeDocument("visible");
+    const app = createFakeApp(snapshot(VERSION_A, "2026-08-09T17:00:00.000Z", [deal("old", 1, "hot")]));
+    const storage = createMemoryStorage();
+    const controller = createSinceAwayController({
+      app, document: documentObject, storage, now: () => returnedAt,
+    });
+    await controller.whenIdle();
+    documentObject.setVisibility("hidden");
+    documentObject.setVisibility("visible");
+    app.emitSnapshot(snapshot(VERSION_B, publicationTime, [deal("new", 2, "hot")]));
+    await controller.whenIdle();
+    assert.strictEqual(!controller.view.element.hidden, shouldShowBriefing,
+      `${publicationTime} is compared exactly with the visibility return cutoff`);
+    assert.strictEqual(storage.getRecord().publication, VERSION_B, "both modes still acknowledge the visible snapshot");
+    controller.disable();
+  }
+}
+
+function testBlankMoverTitlesUseVisibleFallback() {
+  const baseline = compactSnapshot(snapshot(VERSION_A, BASELINE_TIME, [deal("1", 0, "hot")]), NOW_MS);
+  for (const title of ["", " \t\n", "\u00a0"]) {
+    const current = snapshot(VERSION_B, CURRENT_TIME, [Object.assign(deal("1", 1, "hot"), { title })]);
+    assert.strictEqual(compareSnapshots(baseline, current).movers[0].title, "Untitled deal");
+  }
+  const validTitle = " <Example deal> ";
+  const current = snapshot(VERSION_B, CURRENT_TIME, [deal("1", 1, "hot", validTitle)]);
+  assert.strictEqual(compareSnapshots(baseline, current).movers[0].title, validTitle);
 }
 
 async function testStaleReturnReseedsAndRemovesPriorBriefing() {
@@ -1162,6 +1246,53 @@ async function testIndexedDbCommitPrecedesControllerRender() {
   assert.strictEqual(controller.view.element.hidden, false, "rendering begins only after transaction completion");
 }
 
+async function testYearZeroPersistedBaselinesReseedWithoutSyntheticActivity() {
+  const fixtures = fixtureSnapshots();
+  for (const field of ["scrapedAt", "acknowledgedAt"]) {
+    for (const timestamp of ["0000-01-01T00:00:00Z", "0000-02-29T23:59:59.123456789Z"]) {
+      const record = { ...compactSnapshot(fixtures.baseline, NOW_MS - HOUR_MS), [field]: timestamp };
+      const fake = createFakeIndexedDb({ record });
+      const store = createIndexedDbBaselineStore(fake.indexedDb);
+      const outcomes = [];
+      const storage = {
+        acknowledge(nextSnapshot, acknowledgedAtMs) {
+          return store.acknowledge(nextSnapshot, acknowledgedAtMs).then((outcome) => {
+            outcomes.push(outcome);
+            return outcome;
+          });
+        },
+        close() { store.close(); },
+      };
+      const documentObject = new FakeDocument("visible");
+      const originalFocus = documentObject.activeElement;
+      const app = createFakeApp(fixtures.initial);
+      const errors = [];
+      const controller = createSinceAwayController({ app, document: documentObject, storage,
+        now: () => NOW_MS, logger: { error: (...args) => errors.push(args) } });
+      try {
+        await fake.waitForPrepared();
+        assert.strictEqual(controller.view.element.hidden, true, "recovery cannot render before commit");
+        assert.strictEqual(fake.shared.record.publication, VERSION_A);
+        fake.releaseNextCommit();
+        await controller.whenIdle();
+        assert.strictEqual(outcomes.length, 1);
+        assert.deepStrictEqual(outcomes[0], { kind: "seed", write: true, prior: null },
+          `${field} with ${timestamp} reseeds instead of comparing invalid private history`);
+        assert.deepStrictEqual(fake.shared.record, compactSnapshot(fixtures.initial, NOW_MS));
+        assert.strictEqual(controller.view.element.hidden, true, "invalid history creates no catch-up briefing");
+        assert.strictEqual(findByClass(controller.view.element, "since-away-movers-list"), null,
+          "invalid history cannot create a synthetic mover list");
+        assert.strictEqual(documentObject.activeElement, originalFocus);
+        assert.strictEqual(app.viewCalls.length, 0, "calendar recovery leaves the core deal view intact");
+        assert.deepStrictEqual(errors, []);
+      } finally {
+        controller.disable();
+      }
+      assert.ok(fake.shared.connections.every((connection) => connection.closed));
+    }
+  }
+}
+
 async function testSameVersionAcknowledgementRefreshesAge() {
   const fixtures = fixtureSnapshots();
   const day0 = Date.parse("2026-08-01T12:00:00.000Z");
@@ -1207,6 +1338,9 @@ async function testSameVersionAcknowledgementRefreshesAge() {
   assert.strictEqual(controller.view.element.hidden, true, "same-version refresh does not render a briefing");
 
   documentObject.setVisibility("hidden");
+  await fake.waitForPrepared();
+  fake.releaseNextCommit();
+  await controller.whenIdle();
   clock = day4;
   app.emitSnapshot(fixtures.initial);
   documentObject.setVisibility("visible");
@@ -1296,19 +1430,53 @@ async function testIndexedDbAtomicOrderingAndFailures() {
   assert.throws(() => createIndexedDbBaselineStore(null), /unavailable/i);
 }
 
+function testInstallContainsIndexedDbAccessorFailure() {
+  const documentObject = new FakeDocument("visible");
+  const app = createFakeApp(fixtureSnapshots().initial);
+  const ticket = documentObject.createElement("article");
+  ticket.textContent = "Existing core deal";
+  documentObject.dealsList.appendChild(ticket);
+  const errors = [];
+  const denied = new Error("IndexedDB accessor denied.");
+  let reads = 0;
+  const root = {
+    document: documentObject,
+    DealsVelocityApp: app,
+    console: { error: (...args) => errors.push(args) },
+  };
+  Object.defineProperty(root, "indexedDB", {
+    get() { reads += 1; throw denied; },
+  });
+  const { install } = require("../public/features/since-you-were-away.js");
+  assert.strictEqual(install(root), null, "unavailable storage remains an optional startup failure");
+  assert.strictEqual(reads, 1);
+  assert.strictEqual(errors.length, 1);
+  assert.strictEqual(errors[0][1], denied);
+  assert.strictEqual(documentObject.dealsList.children[0] === ticket, true, "the existing core ticket stays in place");
+  assert.strictEqual(documentObject.dealsList.hidden, false);
+  assert.strictEqual(documentObject.getElementById("since-away-briefing"), null);
+  assert.deepStrictEqual(app.viewCalls, []);
+  assert.deepStrictEqual(app.clearCalls, []);
+}
+
 async function testInstallAssetsAndNoRequestSurface() {
   const documentObject = new FakeDocument("visible");
   const app = createFakeApp(null);
   const fake = createFakeIndexedDb();
   const errors = [];
   const { install } = require("../public/features/since-you-were-away.js");
-  const controller = install({
+  const root = {
     document: documentObject,
     DealsVelocityApp: app,
-    indexedDB: fake.indexedDb,
     console: { error: (...args) => errors.push(args) },
+  };
+  let indexedDbReads = 0;
+  Object.defineProperty(root, "indexedDB", {
+    get() { indexedDbReads += 1; return fake.indexedDb; },
   });
+  const controller = install(root);
   assert.ok(controller);
+  assert.strictEqual(indexedDbReads, 1, "storage capability detection and setup reuse the same accessor value");
   const stylesheet = documentObject.querySelector('link[data-since-away-style="true"]');
   assert.strictEqual(stylesheet.href, "/features/since-you-were-away.css");
   assert.strictEqual(stylesheet.rel, "stylesheet");
@@ -1344,9 +1512,11 @@ async function testInstallAssetsAndNoRequestSurface() {
 
 async function main() {
   testPureComparisonContract();
+  testBlankMoverTitlesUseVisibleFallback();
   testExactSeventyTwoHourBoundary();
   testStrictRecordValidation();
   testCalendarExactUtcValidation();
+  testBaselineYearBoundsRejectZeroAndPreserveLegalCalendars();
   testSubMillisecondSnapshotOrdering();
   testExactExtremeVoteGains();
   testOrderingAndInputBounds();
@@ -1357,10 +1527,14 @@ async function main() {
   await testExtremeGainDisplayStaysExact();
   await testHiddenFirstUseAndFailureIsolation();
   await testSuspendedPollingCatchUpAfterVisibilityReturn();
+  await testVisibilityReturnCutoffPreservesSubMillisecondPrecision();
+  await testUnchangedVisibleVisitRefreshesAtDeparture();
   await testStaleReturnReseedsAndRemovesPriorBriefing();
   await testIndexedDbCommitPrecedesControllerRender();
+  await testYearZeroPersistedBaselinesReseedWithoutSyntheticActivity();
   await testSameVersionAcknowledgementRefreshesAge();
   await testIndexedDbAtomicOrderingAndFailures();
+  testInstallContainsIndexedDbAccessorFailure();
   await testInstallAssetsAndNoRequestSurface();
   console.log("since you were away tests passed");
 }

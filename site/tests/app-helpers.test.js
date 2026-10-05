@@ -102,6 +102,12 @@ assert.deepStrictEqual(
 
 assert.strictEqual(formatDiscount(49.4), "-49%");
 assert.strictEqual(formatDiscount(null), "");
+for (const [value, expected] of [
+  [0.1, ""], [0.49, ""], [0.5, "-1%"], [99.4, "-99%"], [99.6, "-100%"], [100, "-100%"],
+  [undefined, ""], [0, ""], [-0.1, ""], [-50, ""], [NaN, ""],
+]) {
+  assert.strictEqual(formatDiscount(value), expected, `discount ${value} follows the whole-percent badge boundary`);
+}
 assert.strictEqual(formatDelta(2), "+2");
 assert.strictEqual(formatDelta(-1), "-1");
 assert.deepStrictEqual(classifyPrice("$56"), { kind: "price", label: "Price", value: "$56" });
@@ -119,6 +125,14 @@ assert.deepStrictEqual(classifyPrice("Extra 10% Off"), {
   kind: "offer",
   label: "Offer",
   value: "Extra 10% Off",
+});
+["$10 off", "$10off", "$ 10.50 OFF", "Save $10"].forEach((value) => {
+  assert.deepStrictEqual(classifyPrice(value), { kind: "offer", label: "Offer", value });
+});
+assert.deepStrictEqual(classifyPrice("$10 after $5 rebate"), {
+  kind: "price",
+  label: "Price",
+  value: "$10 after $5 rebate",
 });
 assert.deepStrictEqual(classifyPrice("Free w/ $30+ Purchase"), {
   kind: "offer",

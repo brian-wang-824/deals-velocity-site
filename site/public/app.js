@@ -3,6 +3,7 @@ const PAGE_SIZE = 25;
 const POLL_FOR_NEW_DATA_MS = 60000; // check the small publication pointer every minute
 const PUBLISHED_DATA_REQUEST_TIMEOUT_MS = 15000;
 const MAX_PUBLISHED_DEALS = 1000;
+const MAX_PUBLISHED_RESPONSE_BYTES = 2 * 1024 * 1024;
 const FEATURE_VIEW_OWNER_PATTERN = /^[a-z][a-z0-9-]{0,39}$/;
 // Mirror the publisher's deal contract so a corrupted public object cannot replace valid UI state.
 const PUBLISHED_DEAL_FIELDS = [
@@ -52,6 +53,7 @@ let scrapedAtIso = null;
 let dealsViewState = "loading";
 let currentPage = 1;
 let countdownTimer = null;
+let lastRefreshFailed = false;
 let publishedDealsLoader = null;
 let currentFeatureSnapshot = null;
 let activeFeatureViewOwner = null;
@@ -71,6 +73,7 @@ const els = HAS_DOCUMENT
       resultsMeta: document.getElementById("results-meta"),
       lastUpdated: document.getElementById("last-updated"),
       nextRefresh: document.getElementById("next-refresh"),
+      refreshStatus: document.getElementById("refresh-status"),
     }
   : {};
 
@@ -80,7 +83,8 @@ function escapeHtml(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+    .replace(/'/g, "&#39;")
+    .replace(/\r/g, "&#13;");
 }
 
 function formatRelativeTime(iso) {
@@ -131,7 +135,8 @@ function filterDealsByPostedWindow(deals, windowKey = "12h", nowMs = Date.now())
 
 function formatDiscount(value) {
   if (value == null || Number.isNaN(Number(value)) || Number(value) <= 0) return "";
-  return `-${Math.round(Number(value))}%`;
+  const rounded = Math.round(Number(value));
+  return rounded > 0 ? `-${rounded}%` : "";
 }
 
 function sortDealsByDiscount(deals) {
@@ -157,7 +162,8 @@ function classifyPrice(value) {
     return { kind: "missing", label: "Price", value: "See deal" };
   }
 
-  const isCurrencyPrice = /^(?:(?:from|starting at)\s+)?\$\s*\d|^\d+\s+for\s+\$\s*\d/i.test(
+  const isDollarSavings = /^\$\s*\d[\d,]*(?:\.\d+)?\s*off$/i.test(normalized);
+  const isCurrencyPrice = !isDollarSavings && /^(?:(?:from|starting at)\s+)?\$\s*\d|^\d+\s+for\s+\$\s*\d/i.test(
     normalized,
   );
   return {
@@ -199,8 +205,9 @@ function formatDelta(value) {
 
 function renderTallyDelta(d) {
   const hasDelta = d.vote_delta != null && !Number.isNaN(Number(d.vote_delta));
+  const tallyWord = Math.abs(Number(d.vote_delta)) === 1 ? "tally" : "tallies";
   const label = hasDelta
-    ? `${formatDelta(d.vote_delta)} tallies since last count`
+    ? `${formatDelta(d.vote_delta)} ${tallyWord} since last count`
     : "pending next count";
   const visibleLabel = hasDelta
     ? `<span class="ticket-rate-value" aria-hidden="true">${formatDelta(d.vote_delta)}</span>
@@ -273,7 +280,8 @@ function renderPostedTime(d) {
 
 function renderVoteMetric(d) {
   const votes = Number.isFinite(Number(d.votes)) ? Number(d.votes) : 0;
-  return `<span class="tally" aria-label="${votes} votes">
+  const voteWord = Math.abs(votes) === 1 ? "vote" : "votes";
+  return `<span class="tally" aria-label="${votes} ${voteWord}">
     <svg viewBox="0 0 20 14" aria-hidden="true">
       <g fill="none" stroke="currentColor" stroke-width="1.6">
         <line x1="2" y1="2" x2="2" y2="12" />
@@ -314,6 +322,7 @@ function renderDeals() {
   if (dealsViewState !== "ready") return;
 
   const focusedElement = document.activeElement;
+  const replacingFocusedRetry = focusedElement && focusedElement === els.dealsList.querySelector(".retry-button");
   const focusedCard = focusedElement && els.dealsList.contains(focusedElement) && focusedElement.closest
     ? focusedElement.closest(".ticket")
     : null;
@@ -333,6 +342,14 @@ function renderDeals() {
     els.dealsList.innerHTML = `<p class="ticket-state">No tickets match that search yet.</p>`;
   } else {
     els.dealsList.innerHTML = pageItems.map(renderDealCard).join("");
+    Array.from(els.dealsList.querySelectorAll(".ticket")).forEach((card, index) => {
+      const threadId = pageItems[index].thread_id;
+      // HTML parsing replaces null characters; DOM assignment preserves validated identities.
+      if (card.getAttribute("data-thread-id") !== threadId) card.setAttribute("data-thread-id", threadId);
+    });
+    Array.from(els.dealsList.querySelectorAll(".ticket-photo img")).forEach((image) => {
+      image.addEventListener("error", () => { image.hidden = true; });
+    });
   }
 
   els.dealsList.setAttribute("aria-busy", "false");
@@ -344,25 +361,30 @@ function renderDeals() {
     );
     const focusTarget = replacement ? replacement.querySelector(".ticket-name") : els.resultsMeta;
     if (focusTarget) focusTarget.focus({ preventScroll: true });
+  } else if (replacingFocusedRetry && !els.dealsList.contains(focusedElement)) {
+    els.resultsMeta.focus({ preventScroll: true });
   }
 }
 
 function renderDealCard(d) {
   const discount = formatDiscount(d.discount_percentage);
   const condition = renderConditionLine(d);
+  const title = typeof d.title === "string" && d.title.trim() ? d.title : "Untitled deal";
+  const imageSource = typeof d.image_url === "string" ? d.image_url.trim() : "";
+  const imageMarkup = imageSource ? `<img src="${escapeHtml(imageSource)}" alt="" loading="lazy" />` : "";
 
   return `
     <article class="ticket" data-thread-id="${escapeHtml(d.thread_id)}">
       ${renderDealHeat(d)}
       <div class="ticket-tear" aria-hidden="true"></div>
       <div class="ticket-photo">
-        <img src="${escapeHtml(d.image_url || "")}" alt="" loading="lazy" />
+        ${imageMarkup}
       </div>
       <div class="ticket-body">
         <div class="ticket-ledger">
           <div class="ticket-ledger-copy">
             <a href="${escapeHtml(d.url)}" target="_blank" rel="noopener" class="ticket-name">
-              ${escapeHtml(d.title)}
+              ${escapeHtml(title)}
             </a>
             ${condition}
             <span class="ticket-source">${escapeHtml(d.store || "Unknown store")} · ${renderPostedTime(d)}</span>
@@ -440,8 +462,12 @@ function renderCountdown() {
   function tick() {
     const msLeft = nextRefresh - Date.now();
     els.lastUpdated.textContent = `● Counter updated ${formatRelativeTime(scrapedAtIso)}`;
+    if (lastRefreshFailed) {
+      els.nextRefresh.textContent = "Refresh unavailable. Keeping the last count; retrying…";
+      return;
+    }
     if (msLeft <= 0) {
-      els.nextRefresh.textContent = "Counting again shortly…";
+      els.nextRefresh.textContent = "Waiting for the next count…";
       return;
     }
     const mins = Math.floor(msLeft / 60000);
@@ -488,8 +514,7 @@ function normalizePublication(value) {
     !/^[0-9a-f]{64}$/.test(version) ||
     !snapshotPathMatch ||
     snapshotPathMatch[1] !== version ||
-    !scrapedAt ||
-    Number.isNaN(Date.parse(scrapedAt)) ||
+    publicationTimestampKey(scrapedAt) === null ||
     !Number.isInteger(dealCount) ||
     dealCount < 0
   ) {
@@ -543,7 +568,7 @@ function deepFreezeJson(value) {
   return value;
 }
 
-function cloneJsonCompatible(value) {
+function cloneJsonCompatible(value, freezeClone = false) {
   if (value === null || typeof value !== "object") return value;
 
   const rootClone = Array.isArray(value) ? new Array(value.length) : {};
@@ -552,7 +577,8 @@ function cloneJsonCompatible(value) {
 
   while (pending.length > 0) {
     const pair = pending.pop();
-    Object.keys(pair.source).forEach((key) => {
+    const keys = Object.keys(pair.source);
+    for (const key of keys) {
       const child = pair.source[key];
       let childClone = child;
       if (child !== null && typeof child === "object") {
@@ -563,21 +589,26 @@ function cloneJsonCompatible(value) {
         clones.set(child, childClone);
         pending.push({ source: child, target: childClone });
       }
-      Object.defineProperty(pair.target, key, {
-        configurable: true,
-        enumerable: true,
-        value: childClone,
-        writable: true,
-      });
-    });
+      if (key === "__proto__") {
+        Object.defineProperty(pair.target, key, {
+          configurable: true,
+          enumerable: true,
+          value: childClone,
+          writable: true,
+        });
+      } else {
+        pair.target[key] = childClone;
+      }
+    }
+    // Child containers can finish independently after their parent is frozen.
+    if (freezeClone) Object.freeze(pair.target);
   }
 
   return rootClone;
 }
 
 function createFeatureSnapshotDescriptor(snapshot, version) {
-  const clonedDeals = cloneJsonCompatible(snapshot.deals);
-  deepFreezeJson(clonedDeals);
+  const clonedDeals = cloneJsonCompatible(snapshot.deals, true);
   return Object.freeze({
     version,
     scrapedAt: snapshot.scrapedAt,
@@ -810,6 +841,18 @@ function isValidUtcTimestamp(value) {
   return Number.isFinite(time) && new Date(time).toISOString().slice(0, 19) === value.slice(0, 19);
 }
 
+function publicationTimestampKey(value) {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+  if (!match || !isValidUtcTimestamp(match[1] + "Z")) return null;
+  const utcTime = Date.parse(match[1] + match[3]);
+  if (!Number.isFinite(utcTime)) return null;
+  const utcSecond = new Date(utcTime).toISOString().slice(0, 19);
+  if (!isValidUtcTimestamp(utcSecond + "Z")) return null;
+  // Interpret offsets on whole seconds so Date cannot discard fractional precision.
+  return utcSecond + "." + ((match[2] || "") + "000000000").slice(0, 9);
+}
+
 function isHttpUrl(value) {
   if (typeof value !== "string" || /[\u0000-\u0020\u007f]/.test(value)) return false;
   try {
@@ -822,7 +865,7 @@ function isHttpUrl(value) {
 
 function isValidPublishedDeal(deal) {
   if (!isRecord(deal) || !hasPublishedDealFields(deal)) return false;
-  if (typeof deal.thread_id !== "string" || !deal.thread_id || deal.thread_id.length > 128) return false;
+  if (typeof deal.thread_id !== "string" || !deal.thread_id || Array.from(deal.thread_id).length > 128) return false;
   if (!["title", "url", "store"].every((field) => typeof deal[field] === "string")) return false;
   if (!isHttpUrl(deal.url)) return false;
   if (![
@@ -857,11 +900,11 @@ function normalizeSnapshot(value, publication) {
   }
 
   const snapshotScrapedAt = String(value.scraped_at || "").trim();
-  const snapshotTime = Date.parse(snapshotScrapedAt);
-  const publicationTime = Date.parse(publication.scrapedAt);
+  const snapshotTime = publicationTimestampKey(snapshotScrapedAt);
+  const publicationTime = publicationTimestampKey(publication.scrapedAt);
   if (
     !isValidUtcTimestamp(snapshotScrapedAt) ||
-    Number.isNaN(snapshotTime) ||
+    snapshotTime === null ||
     snapshotTime !== publicationTime ||
     value.count !== value.deals.length ||
     value.count !== publication.dealCount
@@ -887,6 +930,112 @@ function normalizeSnapshot(value, publication) {
   };
 }
 
+function cancelPublishedBody(body) {
+  if (!body || typeof body.cancel !== "function") return;
+  try {
+    // Cancellation must not delay overflow or timeout rejection.
+    Promise.resolve(body.cancel()).catch(() => {});
+  } catch (_error) {
+    // The request's original failure remains authoritative.
+  }
+}
+
+function publishedTextByteLength(text) {
+  if (typeof TextEncoder === "function") return new TextEncoder().encode(text).byteLength;
+  if (typeof Blob === "function") return new Blob([text]).size;
+
+  let bytes = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length &&
+      text.charCodeAt(index + 1) >= 0xdc00 && text.charCodeAt(index + 1) <= 0xdfff) {
+      bytes += 4;
+      index += 1;
+    } else bytes += 3;
+    if (bytes > MAX_PUBLISHED_RESPONSE_BYTES) return bytes;
+  }
+  return bytes;
+}
+
+async function readPublishedJson(response, label, captureReader) {
+  const tooLarge = new Error(`${label} response is too large.`);
+  const headers = response.headers;
+  if (headers && typeof headers.get === "function") {
+    const encoding = String(headers.get("content-encoding") || "").trim().toLowerCase();
+    const declaredBytes = Number(headers.get("content-length"));
+    // Content-Length can describe compressed bytes while fetch exposes decoded bytes.
+    if ((!encoding || encoding === "identity") && declaredBytes > MAX_PUBLISHED_RESPONSE_BYTES) {
+      cancelPublishedBody(response.body);
+      throw tooLarge;
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === "function" && typeof TextDecoder === "function") {
+    const reader = response.body.getReader();
+    captureReader(reader);
+    const decoder = new TextDecoder();
+    let bytes = 0;
+    let text = "";
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        bytes += chunk.value.byteLength;
+        if (bytes > MAX_PUBLISHED_RESPONSE_BYTES) {
+          cancelPublishedBody(reader);
+          throw tooLarge;
+        }
+        text += decoder.decode(chunk.value, { stream: true });
+      }
+      text += decoder.decode();
+      return JSON.parse(text);
+    } finally {
+      captureReader(null);
+      try { reader.releaseLock(); } catch (_error) { /* Keep the read failure. */ }
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === "function" && typeof Response === "function") {
+    const reader = response.body.getReader();
+    captureReader(reader);
+    const chunks = [];
+    let length = 0;
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        length += chunk.value.byteLength;
+        if (length > MAX_PUBLISHED_RESPONSE_BYTES) {
+          cancelPublishedBody(reader);
+          throw tooLarge;
+        }
+        chunks.push(chunk.value);
+      }
+      const bytes = new Uint8Array(length);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      // Native Response decoding also handles UTF-8 sequences split across chunks.
+      return JSON.parse(await new Response(bytes).text());
+    } finally {
+      captureReader(null);
+      try { reader.releaseLock(); } catch (_error) { /* Keep the read failure. */ }
+    }
+  }
+
+  if (typeof response.text === "function") {
+    const text = await response.text();
+    if (publishedTextByteLength(text) > MAX_PUBLISHED_RESPONSE_BYTES) throw tooLarge;
+    return JSON.parse(text);
+  }
+  // Older adapters and test doubles may expose only their existing JSON method.
+  return await response.json();
+}
+
 async function fetchJson(fetchImpl, url, options, label, timeoutOptions) {
   const configuredTimeoutMs = Number(timeoutOptions && timeoutOptions.requestTimeoutMs);
   const timeoutMs = Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0
@@ -904,10 +1053,12 @@ async function fetchJson(fetchImpl, url, options, label, timeoutOptions) {
     : options;
   const timeoutError = new Error(`${label} request timed out.`);
   let timedOut = false;
+  let bodyReader = null;
   let timeoutId;
   const timeoutPromise = new Promise((_resolve, reject) => {
     timeoutId = setTimeoutImpl(() => {
       timedOut = true;
+      cancelPublishedBody(bodyReader);
       if (controller) controller.abort();
       reject(timeoutError);
     }, timeoutMs);
@@ -915,10 +1066,15 @@ async function fetchJson(fetchImpl, url, options, label, timeoutOptions) {
   const requestPromise = (async () => {
     try {
       const response = await fetchImpl(url, requestOptions);
+      if (timedOut) {
+        cancelPublishedBody(response.body);
+        throw timeoutError;
+      }
       if (!response.ok) {
+        cancelPublishedBody(response.body);
         throw new Error(`${label} request failed (HTTP ${response.status}).`);
       }
-      return await response.json();
+      return await readPublishedJson(response, label, (reader) => { bodyReader = reader; });
     } catch (error) {
       if (timedOut) throw timeoutError;
       throw error;
@@ -941,10 +1097,11 @@ function createPublishedDealsLoader(options) {
     clearTimeoutImpl: options.clearTimeoutImpl,
   };
   let currentVersion = null;
-  let currentScrapedAtMs = Number.NEGATIVE_INFINITY;
+  let currentScrapedAtKey = null;
   let requestSequence = 0;
   let latestAppliedRequest = 0;
   let inFlight = null;
+  let lastFailedSnapshotUrl = null;
 
   async function loadOnce(requestId) {
     const config = normalizeDataConfig(options.config);
@@ -962,35 +1119,43 @@ function createPublishedDealsLoader(options) {
       timeoutOptions,
     );
     const publication = normalizePublication(publicationValue);
-    const publicationTime = Date.parse(publication.scrapedAt);
+    const publicationTime = publicationTimestampKey(publication.scrapedAt);
 
     if (publication.version === currentVersion) {
       return { updated: false, version: currentVersion };
     }
-    if (publicationTime < currentScrapedAtMs) {
+    if (currentScrapedAtKey !== null && publicationTime <= currentScrapedAtKey) {
       return { updated: false, version: currentVersion, superseded: true };
     }
 
     const snapshotUrl = buildSnapshotUrl(config.snapshotBaseUrl, publication.snapshotPath);
-    const snapshotValue = await fetchJson(
-      fetchImpl,
-      snapshotUrl,
-      { cache: "force-cache" },
-      "Deal snapshot",
-      timeoutOptions,
-    );
-    const snapshot = normalizeSnapshot(snapshotValue, publication);
+    let snapshot;
+    try {
+      const snapshotValue = await fetchJson(
+        fetchImpl,
+        snapshotUrl,
+        { cache: snapshotUrl === lastFailedSnapshotUrl ? "reload" : "force-cache" },
+        "Deal snapshot",
+        timeoutOptions,
+      );
+      snapshot = normalizeSnapshot(snapshotValue, publication);
+    } catch (error) {
+      // A complete HTTP response can be cached before its contents are validated.
+      lastFailedSnapshotUrl = snapshotUrl;
+      throw error;
+    }
+    lastFailedSnapshotUrl = null;
 
     // The in-flight guard serializes normal polling. The sequence check also
     // prevents a superseded response from being committed if loading behavior
     // changes to allow replacement requests in the future.
-    if (requestId < latestAppliedRequest || publicationTime < currentScrapedAtMs) {
+    if (requestId < latestAppliedRequest || currentScrapedAtKey !== null && publicationTime <= currentScrapedAtKey) {
       return { updated: false, version: currentVersion, superseded: true };
     }
 
     onSnapshot(snapshot, publication);
     currentVersion = publication.version;
-    currentScrapedAtMs = publicationTime;
+    currentScrapedAtKey = publicationTime;
     latestAppliedRequest = requestId;
     return { updated: true, version: currentVersion };
   }
@@ -1049,10 +1214,23 @@ async function loadDeals(options) {
   if (!silent) renderLoadingState(focusLoading);
   try {
     const result = await getPublishedDealsLoader().load();
+    const recoveringRefresh = lastRefreshFailed;
+    lastRefreshFailed = false;
+    if (recoveringRefresh) {
+      renderCountdown();
+      if (els.refreshStatus) els.refreshStatus.textContent = "Refresh is available again.";
+    }
     // Posted-time filters advance with the clock even between publications.
     if (silent && !result.updated) renderDeals();
     return result;
   } catch (err) {
+    if (silent && scrapedAtIso) {
+      if (!lastRefreshFailed && els.refreshStatus) {
+        els.refreshStatus.textContent = "Refresh unavailable. Keeping the last count; retrying.";
+      }
+      lastRefreshFailed = true;
+      renderCountdown();
+    }
     if (!silent) {
       dealsViewState = "error";
       els.resultsMeta.textContent = "Counter unavailable";

@@ -3,6 +3,7 @@
 import sys
 import unittest
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -37,6 +38,46 @@ def _snapshot(scraped_at, **votes):
 
 
 class TestEnrichDealsWithVelocity(unittest.TestCase):
+    def test_nanosecond_observations_select_the_actual_previous_and_first_votes(self):
+        current = "2026-10-05T12:00:00.000000003Z"
+        deal = enrich_deals_with_velocity([_deal("1", 4)], current, [
+            _snapshot("2026-10-05T12:00:00.000000001Z", **{"1": 1}),
+            _snapshot("2026-10-05T12:00:00.000000002Z", **{"1": 2}),
+            _snapshot(current, **{"1": 4}),
+        ])[0]
+        self.assertEqual(deal["vote_delta"], 2)
+        self.assertEqual(deal["recent_velocity"], 120.0)
+        self.assertEqual(deal["lifetime_velocity"], 180.0)
+        self.assertEqual(deal["momentum_story"]["sparkline_votes"][-1], 4)
+
+    def test_enrichment_rates_use_exact_elapsed_time_across_microsecond_boundaries(self):
+        votes = 36_000_000_000
+        current = "2026-10-05T13:00:00Z"
+        deal = enrich_deals_with_velocity([_deal("1", votes)], current, [
+            _snapshot("2026-10-05T12:00:00.999999999Z", **{"1": 0}),
+            _snapshot(current, **{"1": votes}),
+        ])[0]
+        expected = round(float(Fraction(votes * 3_600_000_000_000, 3_599_000_000_001)), 2)
+        self.assertEqual(deal["recent_velocity"], expected)
+        self.assertEqual(deal["lifetime_velocity"], expected)
+        self.assertEqual(deal["vote_delta"], votes)
+
+    def test_enrichment_minimum_minute_floor_is_preserved_at_nanosecond_boundaries(self):
+        votes = 36_000_000_000
+        for current, elapsed_ns in (
+            ("2026-10-05T12:00:59.999999999Z", 60_000_000_000),
+            ("2026-10-05T12:01:00Z", 60_000_000_000),
+            ("2026-10-05T12:01:00.000000001Z", 60_000_000_001),
+        ):
+            with self.subTest(current=current):
+                deal = enrich_deals_with_velocity([_deal("1", votes)], current, [
+                    _snapshot("2026-10-05T12:00:00Z", **{"1": 0}),
+                    _snapshot(current, **{"1": votes}),
+                ])[0]
+                expected = round(float(Fraction(votes * 3_600_000_000_000, elapsed_ns)), 2)
+                self.assertEqual(deal["recent_velocity"], expected)
+                self.assertEqual(deal["lifetime_velocity"], expected)
+
     def test_empty_current_deals_returns_empty_list(self):
         self.assertEqual(enrich_deals_with_velocity([], "2026-06-22T12:00:00Z", []), [])
 
@@ -66,6 +107,33 @@ class TestEnrichDealsWithVelocity(unittest.TestCase):
         self.assertEqual(deal["recent_velocity"], 12.0)
         self.assertEqual(deal["lifetime_velocity"], 12.0)
         self.assertEqual(deal["velocity_label"], "hot")
+
+    def test_unsafe_vote_delta_is_null_without_losing_valid_vote_observations(self):
+        scraped_at = "2026-06-22T13:00:00Z"
+        for previous, current in ((-9007199254740991, 10), (9007199254740991, -10)):
+            with self.subTest(previous=previous, current=current):
+                snapshots = [
+                    _snapshot("2026-06-22T12:00:00Z", **{"1": previous}),
+                    _snapshot(scraped_at, **{"1": current}),
+                ]
+                deal = enrich_deals_with_velocity([_deal("1", current)], scraped_at, snapshots)[0]
+                self.assertIsNone(deal["vote_delta"])
+                self.assertEqual(deal["votes"], current)
+                self.assertEqual(deal["momentum_story"]["sparkline_votes"][-1], current)
+                self.assertIn(previous, deal["momentum_story"]["sparkline_votes"])
+                self.assertEqual(deal["recent_velocity"] > 0, current > previous)
+                self.assertEqual(deal["lifetime_velocity"], deal["recent_velocity"])
+
+    def test_safe_vote_delta_boundaries_are_preserved(self):
+        scraped_at = "2026-06-22T13:00:00Z"
+        for current in (-9007199254740991, 9007199254740991):
+            with self.subTest(current=current):
+                snapshots = [
+                    _snapshot("2026-06-22T12:00:00Z", **{"1": 0}),
+                    _snapshot(scraped_at, **{"1": current}),
+                ]
+                deal = enrich_deals_with_velocity([_deal("1", current)], scraped_at, snapshots)[0]
+                self.assertEqual(deal["vote_delta"], current)
 
     def test_new_deal_mid_window_has_no_false_zero_velocity(self):
         scraped_at = "2026-06-22T13:00:00Z"
@@ -114,6 +182,23 @@ class TestEnrichDealsWithVelocity(unittest.TestCase):
         )[0]
         self.assertEqual(deal["discount_percentage"], 50.0)
 
+    def test_percentage_offers_preserve_text_without_calculating_discount(self):
+        scraped_at = "2026-06-22T12:00:00Z"
+        for price, expected in (
+            ("20% off", None), ("Extra 10% Off", None), ("20% off w/ $35 purchase", None),
+            ("$10 with 20% coupon", 80), ("2 for $0.40", 99.2),
+            ("from $20", 60), ("10", 80), ("$0", 100), ("Free w/ $35 purchase", None),
+            ("Save $10", None), ("$10 off", None), ("Buy 2 Get 1 Free", None),
+        ):
+            with self.subTest(price=price):
+                deal = enrich_deals_with_velocity(
+                    [_deal("1", 10, price=price, original_price="$50")],
+                    scraped_at, [_snapshot(scraped_at, **{"1": 10})],
+                )[0]
+                self.assertEqual(deal["discount_percentage"], expected)
+                self.assertEqual(deal["price"], price)
+                self.assertEqual(deal["votes"], 10)
+
     def test_multi_buy_discount_uses_offer_amount(self):
         scraped_at = "2026-06-22T12:00:00Z"
         deal = enrich_deals_with_velocity(
@@ -122,6 +207,21 @@ class TestEnrichDealsWithVelocity(unittest.TestCase):
             [_snapshot(scraped_at, **{"1": 10})],
         )[0]
         self.assertEqual(deal["discount_percentage"], 96.9)
+
+    def test_nonfinite_amounts_and_discount_overflow_produce_no_discount(self):
+        scraped_at = "2026-06-22T12:00:00Z"
+        for label, price, original_price in (
+            ("nonfinite price", "$" + "9" * 309, "$20"),
+            ("nonfinite original", "$10", "$" + "9" * 309),
+            ("finite amount overflows discount", "$1" + "0" * 308, "$1"),
+        ):
+            with self.subTest(label=label):
+                deal = enrich_deals_with_velocity(
+                    [_deal("1", 10, price=price, original_price=original_price)],
+                    scraped_at,
+                    [_snapshot(scraped_at, **{"1": 10})],
+                )[0]
+                self.assertIsNone(deal["discount_percentage"])
 
     def test_sorted_by_recent_velocity_descending(self):
         scraped_at = "2026-06-22T13:00:00Z"
@@ -178,6 +278,14 @@ class TestEnrichDealsWithVelocity(unittest.TestCase):
 
 
 class TestComputeVelocityAndLabels(unittest.TestCase):
+    def test_public_datetime_velocity_preserves_naive_aware_and_minute_floor_behavior(self):
+        for suffix in ("", "+01:00"):
+            with self.subTest(suffix=suffix):
+                previous = datetime.fromisoformat("2026-10-05T12:00:00.999999" + suffix)
+                current = datetime.fromisoformat("2026-10-05T13:00:00" + suffix)
+                self.assertEqual(compute_velocity(36_000_000_000, current, 0, previous), 36010002768.54)
+                self.assertEqual(compute_velocity(2, previous, 1, current), 60.0)
+
     def test_compute_velocity_handles_missing_previous(self):
         self.assertIsNone(compute_velocity(10, datetime(2026, 1, 1, 12), None, None))
 

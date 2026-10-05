@@ -1,13 +1,14 @@
 """Run one Slickdeals scrape and publish it without rebuilding the website.
 
 The rolling velocity state and immutable public snapshots live in Supabase.
-GitHub Actions invokes this script every ten minutes; Render only rebuilds
-when application code changes.
+An operator-managed scheduler dispatches the manual GitHub Actions workflow;
+Render only rebuilds when application code changes.
 """
 
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import os
 import re
@@ -24,11 +25,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from scraper.scraper import fetch_frontpage_deals  # noqa: E402
+from scraper.timestamps import utc_timestamp_nanoseconds  # noqa: E402
 from scraper.velocity import enrich_deals_with_velocity  # noqa: E402
 
 MAX_SNAPSHOTS = 48  # ~8 hours at a 10-minute cadence
 MAX_DEALS = 1000
 MAX_SAFE_INTEGER = (2**53) - 1  # Match JavaScript/Edge Function validation.
+MAX_DEAL_DATA_RESPONSE_BYTES = 3 * 1024 * 1024  # Includes the 2 MiB state and its publication context.
 STATE_SCHEMA_VERSION = 1
 DATA_FUNCTION_URL_ENV = "SUPABASE_DEAL_DATA_FUNCTION_URL"
 DATA_FUNCTION_SECRET_ENV = "DEAL_DATA_PUBLISH_SECRET"
@@ -57,7 +60,10 @@ def _parse_timestamp(value: object, label: str) -> datetime:
         raise ValueError(f"{label} is not valid ISO-8601.") from exc
     if parsed.tzinfo is None:
         raise ValueError(f"{label} must include a timezone.")
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError(f"{label} is outside the supported UTC calendar range.") from exc
 
 
 def _utc_iso(value: datetime) -> str:
@@ -84,7 +90,7 @@ def validate_compact_state(state: object) -> dict:
         raise ValueError("Velocity state must be a JSON object.")
     if set(state) != {"schema_version", "snapshots"}:
         raise ValueError("Velocity state has unexpected or missing fields.")
-    if state["schema_version"] != STATE_SCHEMA_VERSION:
+    if isinstance(state["schema_version"], bool) or state["schema_version"] != STATE_SCHEMA_VERSION:
         raise ValueError(f"Unsupported velocity-state schema: {state['schema_version']!r}.")
 
     snapshots = state["snapshots"]
@@ -98,6 +104,7 @@ def validate_compact_state(state: object) -> dict:
         if not isinstance(snapshot, dict) or set(snapshot) != {"scraped_at", "votes"}:
             raise ValueError(f"Velocity snapshot {index} has an invalid shape.")
         snapshot_time = _parse_timestamp(snapshot["scraped_at"], f"snapshots[{index}].scraped_at")
+        snapshot_time = utc_timestamp_nanoseconds(snapshot["scraped_at"], snapshot_time)
         if previous_time is not None and snapshot_time <= previous_time:
             raise ValueError("Velocity snapshots must be strictly chronological.")
         previous_time = snapshot_time
@@ -162,6 +169,8 @@ def append_compact_snapshot(state: dict, snapshot: dict) -> dict:
     if state["snapshots"]:
         latest = _parse_timestamp(state["snapshots"][-1]["scraped_at"], "latest scraped_at")
         current = _parse_timestamp(snapshot["scraped_at"], "current scraped_at")
+        latest = utc_timestamp_nanoseconds(state["snapshots"][-1]["scraped_at"], latest)
+        current = utc_timestamp_nanoseconds(snapshot["scraped_at"], current)
         if current <= latest:
             raise ValueError("Current scrape time must be newer than the published velocity state.")
     snapshots = [*state["snapshots"], snapshot][-MAX_SNAPSHOTS:]
@@ -186,9 +195,16 @@ def _deal_data_settings() -> tuple[str, str]:
 def _error_detail(error: urllib.error.HTTPError) -> str:
     try:
         detail = error.read(1000).decode("utf-8", errors="replace").strip()
-    except (OSError, AttributeError):
+    except (OSError, AttributeError, http.client.HTTPException):
         detail = ""
     return f": {detail}" if detail else ""
+
+
+def _read_deal_data_response(response, label: str) -> bytes:
+    raw = response.read(MAX_DEAL_DATA_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_DEAL_DATA_RESPONSE_BYTES:
+        raise DealDataError(f"Deal-data {label} response is too large.")
+    return raw
 
 
 def fetch_publication_context() -> dict:
@@ -205,16 +221,16 @@ def fetch_publication_context() -> dict:
                 return _empty_publication_context()
             if not 200 <= response.status < 300:
                 raise DealDataError(f"Deal-data state request returned HTTP {response.status}.")
-            raw = response.read()
+            raw = _read_deal_data_response(response, "state")
     except urllib.error.HTTPError as exc:
         raise DealDataError(f"Deal-data state request returned HTTP {exc.code}{_error_detail(exc)}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         raise DealDataError(f"Deal-data state request failed: {exc}") from exc
 
     try:
         context = json.loads(raw)
         return validate_publication_context(context)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise DealDataError(f"Deal-data state response was invalid: {exc}") from exc
 
 
@@ -224,11 +240,12 @@ def publish_snapshot(snapshot: dict, state: dict, parent_version: str | None) ->
     if parent_version is not None and not PUBLICATION_VERSION_PATTERN.fullmatch(parent_version):
         raise ValueError("parent_version must be null or a lowercase SHA-256 value.")
     base_url, secret = _deal_data_settings()
+    # Preserve normal UTF-8 and use JSON escapes for Edge-accepted surrogate IDs.
     body = json.dumps(
         {"parent_version": parent_version, "snapshot": snapshot, "state": state},
         separators=(",", ":"),
         ensure_ascii=False,
-    ).encode("utf-8")
+    ).encode("utf-8", errors="backslashreplace")
     request = urllib.request.Request(
         f"{base_url}/publish",
         data=body,
@@ -243,15 +260,15 @@ def publish_snapshot(snapshot: dict, state: dict, parent_version: str | None) ->
         with urllib.request.urlopen(request, timeout=60) as response:
             if not 200 <= response.status < 300:
                 raise DealDataError(f"Deal-data publish returned HTTP {response.status}.")
-            raw = response.read()
+            raw = _read_deal_data_response(response, "publish")
     except urllib.error.HTTPError as exc:
         raise DealDataError(f"Deal-data publish returned HTTP {exc.code}{_error_detail(exc)}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         raise DealDataError(f"Deal-data publish failed: {exc}") from exc
 
     try:
         result = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise DealDataError("Deal-data publish returned invalid JSON.") from exc
     if not isinstance(result, dict) or result.get("ok") is not True:
         raise DealDataError("Deal-data publish did not confirm success.")
@@ -294,7 +311,7 @@ def dispatch_notifications(snapshot: dict) -> bool:
                 return False
         print("Notification snapshot dispatched.")
         return True
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException) as exc:
         print(f"WARNING: notification dispatch failed: {exc}")
         return False
 

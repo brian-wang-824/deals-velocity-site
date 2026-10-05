@@ -18,14 +18,18 @@ Performance notes (see project audit for full context):
 from __future__ import annotations
 
 import re
+import stringprep
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from ipaddress import IPv4Address, IPv6Address
+from math import isfinite
 from typing import Optional
 from urllib.parse import urljoin, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, CData, NavigableString
+
+from .momentum import MAX_SAFE_INTEGER
 
 try:
     import httpx
@@ -49,9 +53,16 @@ _ABS_DATE_RE = re.compile(
 )
 _YESTERDAY_RE = re.compile(r"Yesterday\s+(\d{1,2}):(\d{2})\s*(AM|PM)", re.IGNORECASE)
 _TODAY_RE = re.compile(r"Today\s+(\d{1,2}):(\d{2})\s*(AM|PM)", re.IGNORECASE)
-_HOURS_AGO_RE = re.compile(r"(\d+)\s*h(?:\s*\d+\s*m)?\s*ago", re.IGNORECASE)
+_DAYS_AGO_RE = re.compile(r"(\d+)\s*days?\s*ago", re.IGNORECASE)
+_HOURS_AGO_RE = re.compile(r"(\d+)\s*h(?:\s*(\d+)\s*m)?\s*ago", re.IGNORECASE)
 _MINUTES_AGO_RE = re.compile(r"(\d+)\s*m\s*ago", re.IGNORECASE)
 _CURRENCY_AMOUNT_RE = re.compile(r"\$\s*(\d[\d,]*(?:\.\d+)?)")
+_FREE_PRICE_RE = re.compile(r"\s*free\b", re.IGNORECASE)
+_STANDALONE_PRICE_OFFER_RE = re.compile(
+    rf"\s*(?:save\s*{_CURRENCY_AMOUNT_RE.pattern}|{_CURRENCY_AMOUNT_RE.pattern}\s*off|"
+    r"buy\s*\d+\s*get\s*\d+\s*free)\s*",
+    re.IGNORECASE,
+)
 
 _MONTHS = {
     "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
@@ -81,28 +92,48 @@ class Deal:
     scraped_at: datetime
 
 
-def _parse_int(value: Optional[str], default: int = 0) -> int:
+def _parse_int(value: Optional[str], default: int = 0) -> Optional[int]:
+    """Parse a source count, distinguishing unusable numbers from missing text."""
     if not value:
         return default
     digits = re.sub(r"[^\d]", "", value)
     if not digits:
         return default
-    number = int(digits)
+    try:
+        number = int(digits)
+    except ValueError:
+        return None
+    if number > MAX_SAFE_INTEGER:
+        return None
     return -number if value.lstrip().startswith(("-", "\u2212")) else number
+
+
+def _parse_nonnegative_count(value: Optional[str]) -> int:
+    number = _parse_int(value)
+    return number if number is not None and number >= 0 else 0
 
 
 def _parse_price_to_float(price_str: Optional[str]) -> Optional[float]:
     """Convert price text like '$149' or '2 for $0.40' to float."""
-    if not price_str:
+    # Currency following a Free label describes qualification or value, not a price.
+    if not price_str or _FREE_PRICE_RE.match(price_str):
+        return None
+    # Standalone savings and quantity offers do not state a purchase amount.
+    if _STANDALONE_PRICE_OFFER_RE.fullmatch(price_str):
         return None
     currency_amount = _CURRENCY_AMOUNT_RE.search(price_str)
+    # A leading percentage offer cannot identify a monetary purchase price.
+    percent_position = price_str.find("%")
+    if percent_position >= 0 and (currency_amount is None or percent_position < currency_amount.start()):
+        return None
     cleaned = (
         currency_amount.group(1).replace(",", "")
         if currency_amount
         else re.sub(r"[^\d.]", "", price_str)
     )
     try:
-        return float(cleaned) if cleaned else None
+        amount = float(cleaned) if cleaned else None
+        return amount if amount is not None and isfinite(amount) else None
     except ValueError:
         return None
 
@@ -112,7 +143,7 @@ def _parse_time_to_datetime(time_str: str, reference_date: datetime) -> Optional
 
     Handles absolute dates ("Jun 18, 2026 03:17 AM"), relative dates
     ("Yesterday 07:27 PM", "Today 04:18 AM"), and relative times
-    ("2h ago", "30m ago", "2h 30m ago"). Slickdeals times are already UTC.
+    ("2 days ago", "2h ago", "30m ago", "2h 30m ago"). Slickdeals times are already UTC.
     """
     if not time_str:
         return None
@@ -127,6 +158,8 @@ def _parse_time_to_datetime(time_str: str, reference_date: datetime) -> Optional
         month = _MONTHS.get(month_str.lower())
         if month:
             hour = int(hour)
+            if not 1 <= hour <= 12:
+                return None
             if ampm.upper() == "PM" and hour != 12:
                 hour += 12
             elif ampm.upper() == "AM" and hour == 12:
@@ -140,20 +173,24 @@ def _parse_time_to_datetime(time_str: str, reference_date: datetime) -> Optional
     if yesterday_match:
         hour, minute, ampm = yesterday_match.groups()
         hour = int(hour)
+        if not 1 <= hour <= 12:
+            return None
         if ampm.upper() == "PM" and hour != 12:
             hour += 12
         elif ampm.upper() == "AM" and hour == 12:
             hour = 0
-        yesterday = reference_date - timedelta(days=1)
         try:
+            yesterday = reference_date - timedelta(days=1)
             return datetime(yesterday.year, yesterday.month, yesterday.day, hour, int(minute), 0)
-        except ValueError:
+        except (ValueError, OverflowError):
             pass
 
     today_match = _TODAY_RE.search(time_str)
     if today_match:
         hour, minute, ampm = today_match.groups()
         hour = int(hour)
+        if not 1 <= hour <= 12:
+            return None
         if ampm.upper() == "PM" and hour != 12:
             hour += 12
         elif ampm.upper() == "AM" and hour == 12:
@@ -163,23 +200,47 @@ def _parse_time_to_datetime(time_str: str, reference_date: datetime) -> Optional
         except ValueError:
             pass
 
-    hours_match = _HOURS_AGO_RE.search(time_str)
-    minutes_match = _MINUTES_AGO_RE.search(time_str)
+    # Partial matches can turn malformed signed or decimal ages into unsigned ages.
+    days_match = _DAYS_AGO_RE.fullmatch(time_str)
+    if days_match:
+        try:
+            return (reference_date - timedelta(days=int(days_match.group(1)))).replace(tzinfo=None)
+        except (ValueError, OverflowError):
+            return None
+
+    hours_match = _HOURS_AGO_RE.fullmatch(time_str)
+    minutes_match = _MINUTES_AGO_RE.fullmatch(time_str)
     if hours_match or minutes_match:
-        hours = int(hours_match.group(1)) if hours_match else 0
-        minutes = int(minutes_match.group(1)) if minutes_match else 0
-        return (reference_date - timedelta(hours=hours, minutes=minutes)).replace(tzinfo=None)
+        try:
+            hours = int(hours_match.group(1)) if hours_match else 0
+            minutes = int(hours_match.group(2) or 0) if hours_match else int(minutes_match.group(1))
+            return (reference_date - timedelta(hours=hours, minutes=minutes)).replace(tzinfo=None)
+        except (ValueError, OverflowError):
+            return None
 
     return None
+
+
+def _card_text(element) -> str:
+    """Collapse whitespace and explicit breaks without separating inline compounds."""
+    parts = []
+    for descendant in element.descendants:
+        if type(descendant) in (NavigableString, CData):
+            parts.append(str(descendant))
+        elif getattr(descendant, "name", None) == "br":
+            parts.append(" ")
+    return " ".join("".join(parts).split())
 
 
 def _parse_posted_time(timestamp_el, scraped_at: datetime) -> Optional[datetime]:
     if not timestamp_el:
         return None
-    time_str = timestamp_el.get("title") or timestamp_el.get_text(strip=True)
-    if not time_str:
-        return None
-    return _parse_time_to_datetime(time_str, scraped_at)
+    for time_str in (timestamp_el.get("title"), _card_text(timestamp_el)):
+        if time_str:
+            parsed_time = _parse_time_to_datetime(time_str, scraped_at)
+            if parsed_time is not None:
+                return parsed_time
+    return None
 
 
 def _scraped_at_fallback(scraped_at: datetime) -> datetime:
@@ -203,12 +264,50 @@ def _deal_url(href: Optional[str]) -> str:
                 return BASE_URL
             IPv6Address(hostname)
         else:
+            source_labels = re.split(r"[.\u3002\uff0e\uff61]", hostname)
             labels = [
                 label[4:].encode("ascii").decode("punycode") if label.lower().startswith("xn--") else label
-                for label in re.split(r"[.\u3002\uff0e\uff61]", hostname)
+                for label in source_labels
             ]
             if any(label and unicodedata.category(label[0]).startswith("M") for label in labels):
                 return BASE_URL
+            for source_label, label in zip(source_labels, labels):
+                is_ace = source_label.lower().startswith("xn--")
+                normalized = unicodedata.normalize("NFKC", label)
+                # IDNA2003 accepts mapped dots and non-normalized ACE labels
+                # that the browser rejects. Use normalization only to validate.
+                if any(separator in normalized for separator in ".\u3002\uff0e\uff61"):
+                    return BASE_URL
+                if is_ace and (
+                    normalized != label or label.lower() != label
+                    or any(
+                        stringprep.in_table_b1(character)
+                        # These ignored variation selectors postdate the B1 table.
+                        or "\U000e0100" <= character <= "\U000e01ef" or character == "\u180f"
+                        for character in label
+                    )
+                ):
+                    return BASE_URL
+                directions = [unicodedata.bidirectional(character) for character in normalized]
+                # Legacy bidi tables miss newer L characters. Reject mixed labels
+                # that fail the publication or browser URL checks.
+                if "L" in directions and any(direction in {"R", "AL"} for direction in directions) and (
+                    not is_ace or any(stringprep.in_table_d1(character) for character in normalized)
+                ):
+                    return BASE_URL
+                if "AN" in directions:
+                    non_mark_directions = [direction for direction in directions if direction != "NSM"]
+                    # Unicode source labels must pass Chromium's bidi admission;
+                    # shared-admitted ACE labels retain the server's terminal-AN form.
+                    if not is_ace and directions[0] not in {"R", "AL"} or (
+                        is_ace and directions[0] == "L" and "AN" in non_mark_directions[:-1]
+                    ):
+                        return BASE_URL
+                    last = non_mark_directions[-1]
+                    if last not in {"L", "R", "AL", "EN", "AN"} or (
+                        directions[0] != "L" and any(direction in {"L", "EN"} for direction in directions)
+                    ):
+                        return BASE_URL
             unicode_hostname = ".".join(labels)
             if any(unicodedata.category(character).startswith("C") for character in unicode_hostname):
                 return BASE_URL
@@ -236,34 +335,36 @@ def parse_deals(html: str, scraped_at: Optional[datetime] = None) -> list[Deal]:
         if not thread_id:
             continue
         thread_id = str(thread_id)
-        if thread_id in seen_thread_ids:
+        if len(thread_id) > 128 or thread_id in seen_thread_ids:
             continue
 
         title_el = card.select_one("a.dealCard__title")
-        title = title_el.get_text(strip=True) if title_el else "Untitled deal"
+        title = _card_text(title_el) if title_el else "Untitled deal"
         href = title_el.get("href") if title_el else None
         url = _deal_url(href)
 
         store_el = card.select_one(".dealCard__storeLink")
-        store = store_el.get_text(strip=True) if store_el else ""
+        store = _card_text(store_el) if store_el else ""
 
         price_el = card.select_one(".dealCard__price")
         original_el = card.select_one(".dealCard__originalPrice")
-        price = price_el.get_text(strip=True) if price_el else None
-        original_price = original_el.get_text(strip=True) if original_el else None
+        price = _card_text(price_el) if price_el else None
+        original_price = _card_text(original_el) if original_el else None
 
         vote_el = card.select_one(".dealCardSocialControls__voteCount")
         comment_el = card.select_one(".dealCardSocialControls__commentsCount")
         votes = _parse_int(vote_el.get_text(strip=True) if vote_el else None)
-        comments = _parse_int(comment_el.get_text(strip=True) if comment_el else None)
-        views = _parse_int(card.get("viewscount"))
+        if votes is None:
+            continue
+        comments = _parse_nonnegative_count(comment_el.get_text(strip=True) if comment_el else None)
+        views = _parse_nonnegative_count(card.get("viewscount"))
 
         timestamp_el = card.select_one(".dealCard__timestamp")
         posted_label = None
         posted_time = _scraped_at_fallback(scraped_at)
         posted_time_source = "card"
         if timestamp_el:
-            posted_label = timestamp_el.get("title") or timestamp_el.get_text(strip=True)
+            posted_label = timestamp_el.get("title") or _card_text(timestamp_el)
             posted_time = _parse_posted_time(timestamp_el, scraped_at) or _scraped_at_fallback(scraped_at)
         else:
             posted_label = "frontpage timestamp unavailable"

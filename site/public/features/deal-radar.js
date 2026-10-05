@@ -367,6 +367,12 @@
     railControls.appendChild(openButton);
 
     var dialog = createElement(documentObject, "dialog", "deal-radar-dialog");
+    var nativeDialog = typeof dialog.showModal === "function" && typeof dialog.close === "function";
+    if (!nativeDialog) {
+      dialog.hidden = true;
+      dialog.setAttribute("role", "dialog");
+      dialog.setAttribute("data-dialog-fallback", "");
+    }
     dialog.id = "deal-radar-dialog";
     dialog.setAttribute("aria-labelledby", "deal-radar-title");
     var shell = createElement(documentObject, "div", "deal-radar-shell");
@@ -445,7 +451,6 @@
     }
 
     var nameInput = labeledInput("Rule name", "deal-radar-name", "text", "1\u201340 characters");
-    nameInput.maxLength = 40;
     var keywordsInput = labeledInput("Title keywords", "deal-radar-keywords", "text", "Comma-separated; any keyword may match");
     var storesInput = labeledInput("Stores", "deal-radar-stores", "text", "Comma-separated; store names match exactly");
     var exclusionsInput = labeledInput("Exclude terms", "deal-radar-exclusions", "text", "Comma-separated; any match excludes the deal");
@@ -530,9 +535,11 @@
     var snapshot = app.getCurrentSnapshot();
     var viewOwner = null;
     var editingId = null;
+    var editingRuleRevision = null;
     var editorSession = 0;
     var savingEditor = false;
     var returnFocus = openButton;
+    var fallbackBackground = null;
     var editorReturnFocusKey = "toolbar:new";
     var notificationAdapter = windowObject.DealNotifications || null;
     var notificationState = notificationAdapter ? notificationAdapter.getPublicState() : null;
@@ -571,6 +578,58 @@
       return false;
     }
 
+    function fallbackTabControls() {
+      return Array.prototype.slice.call(dialog.querySelectorAll("a[href],button,input,select,textarea,[tabindex]"))
+        .filter(function (control) {
+          return control.tabIndex >= 0 && controlIsUsable(control) &&
+            (typeof control.getClientRects !== "function" || control.getClientRects().length > 0);
+        });
+    }
+
+    function containFallbackFocus() {
+      if (fallbackBackground && !controlIsUsable(documentObject.activeElement)) closeButton.focus();
+    }
+
+    function beginFallbackModal() {
+      fallbackBackground = Array.prototype.slice.call(documentObject.body.children).filter(function (element) {
+        return element !== dialog && !element.contains(dialog);
+      }).map(function (element) {
+        var saved = { element: element, inert: element.getAttribute("inert"), ariaHidden: element.getAttribute("aria-hidden") };
+        element.setAttribute("inert", "");
+        element.setAttribute("aria-hidden", "true");
+        return saved;
+      });
+      dialog.setAttribute("aria-modal", "true");
+    }
+
+    function endFallbackModal() {
+      var background = fallbackBackground;
+      fallbackBackground = null;
+      if (!background) return;
+      background.forEach(function (saved) {
+        if (saved.inert === null) saved.element.removeAttribute("inert");
+        else saved.element.setAttribute("inert", saved.inert);
+        if (saved.ariaHidden === null) saved.element.removeAttribute("aria-hidden");
+        else saved.element.setAttribute("aria-hidden", saved.ariaHidden);
+      });
+      dialog.removeAttribute("aria-modal");
+    }
+
+    function blockFallbackBackground(event) {
+      if (!fallbackBackground || dialog.contains(event.target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      // Keep the guard through click so a closing pointerdown cannot activate the page.
+      if (event.type === "click") closeDialog();
+    }
+
+    if (!nativeDialog) {
+      documentObject.addEventListener("focusin", containFallbackFocus, true);
+      documentObject.addEventListener("pointerdown", blockFallbackBackground, true);
+      documentObject.addEventListener("mousedown", blockFallbackBackground, true);
+      documentObject.addEventListener("click", blockFallbackBackground, true);
+    }
+
     function focusCandidates(keys) {
       if (!dialogIsOpen()) return false;
       for (var index = 0; index < keys.length; index += 1) {
@@ -604,6 +663,10 @@
 
     function ruleById(id) {
       return ruleByIdInEnvelope(envelope, id);
+    }
+
+    function ruleRevision(rule) {
+      return JSON.stringify(LOCAL_RULE_KEYS.map(function (key) { return rule[key]; }));
     }
 
     function currentMatches(rule) {
@@ -990,6 +1053,7 @@
       editorSession += 1;
       editorReturnFocusKey = focusKey(documentObject.activeElement) || "toolbar:new";
       editingId = rule ? rule.id : null;
+      editingRuleRevision = rule ? ruleRevision(rule) : null;
       editorTitle.textContent = rule ? "Edit rule" : "New rule";
       nameInput.value = rule ? rule.name : "";
       keywordsInput.value = rule ? rule.keywords.join(", ") : "";
@@ -1009,6 +1073,7 @@
     function closeEditor(restoreMode) {
       editorSession += 1;
       editingId = null;
+      editingRuleRevision = null;
       editor.hidden = true;
       setValidation("");
       if (restoreMode === false) return;
@@ -1090,6 +1155,7 @@
     async function saveEditor() {
       if (savingEditor) return;
       var savedEditingId = editingId;
+      var savedEditingRuleRevision = editingRuleRevision;
       var savedEditorSession = editorSession;
       try {
         var notifyAt = pushToggle.checked ? HEATS.filter(function (heat) {
@@ -1115,6 +1181,9 @@
           priorRule = savedEditingId ? ruleByIdInEnvelope(latest, savedEditingId) : null;
           if (savedEditingId && !priorRule) {
             throw new Error("This rule was deleted in another tab. Close the editor and try again.");
+          }
+          if (priorRule && ruleRevision(priorRule) !== savedEditingRuleRevision) {
+            throw new Error("This rule changed in another tab. Close the editor and reopen it before saving.");
           }
           var rules = latest.rules.slice();
           if (savedEditingId) {
@@ -1177,11 +1246,15 @@
           renderRules();
           return;
         }
-        queueFocus([
-          nextRule ? "rule:" + nextRule.id + ":delete" : "toolbar:new",
-          "toolbar:new",
-          "dialog:close",
-        ]);
+        var restoreDeleteFocus = focusKey(documentObject.activeElement) === "rule:" + rule.id + ":delete" ||
+          editingId === rule.id && editor.contains(documentObject.activeElement);
+        if (restoreDeleteFocus) {
+          queueFocus([
+            nextRule ? "rule:" + nextRule.id + ":delete" : "toolbar:new",
+            "toolbar:new",
+            "dialog:close",
+          ]);
+        }
         if (editingId === rule.id) closeEditor(false);
         reconcileOwnedView();
         renderRules();
@@ -1192,21 +1265,43 @@
     }
 
     function closeDialog() {
-      if (typeof dialog.close === "function") dialog.close();
-      else dialog.removeAttribute("open");
+      if (nativeDialog) dialog.close();
+      else {
+        dialog.removeAttribute("open");
+        dialog.hidden = true;
+        endFallbackModal();
+      }
       if (returnFocus && typeof returnFocus.focus === "function") returnFocus.focus();
     }
 
     openButton.addEventListener("click", function () {
+      if (!nativeDialog && fallbackBackground) return;
       refreshFromStorage();
       returnFocus = documentObject.activeElement || openButton;
-      if (typeof dialog.showModal === "function") dialog.showModal();
-      else dialog.setAttribute("open", "");
+      if (nativeDialog) dialog.showModal();
+      else {
+        dialog.hidden = false;
+        dialog.setAttribute("open", "");
+      }
       closeButton.focus();
+      if (!nativeDialog) beginFallbackModal();
     });
     closeButton.addEventListener("click", closeDialog);
     dialog.addEventListener("close", function () {
       if (returnFocus && typeof returnFocus.focus === "function") returnFocus.focus();
+    });
+    dialog.addEventListener("keydown", function (event) {
+      if (!nativeDialog && dialogIsOpen() && (event.key === "Escape" || event.key === "Esc")) {
+        event.preventDefault();
+        closeDialog();
+      } else if (!nativeDialog && fallbackBackground && event.key === "Tab") {
+        var controls = fallbackTabControls();
+        var index = controls.indexOf(documentObject.activeElement);
+        if (index === -1 || event.shiftKey && index === 0 || !event.shiftKey && index === controls.length - 1) {
+          event.preventDefault();
+          ((event.shiftKey ? controls[controls.length - 1] : controls[0]) || closeButton).focus();
+        }
+      }
     });
     dialog.addEventListener("click", function (event) { if (event.target === dialog) closeDialog(); });
     newButton.addEventListener("click", function () { openEditor(null); });
@@ -1232,7 +1327,10 @@
     retryButton.addEventListener("click", retryCurrentRemoteSync);
     if (typeof windowObject.addEventListener === "function") {
       windowObject.addEventListener("storage", function (event) {
-        if (!event || event.key !== STORAGE_KEY) return;
+        if (!event || event.key !== STORAGE_KEY && event.key !== null) return;
+        try {
+          if (event.storageArea && event.storageArea !== getWindowLocalStorage(windowObject)) return;
+        } catch (_error) {}
         refreshFromStorage();
       });
       windowObject.addEventListener("pagehide", removeOwnFallbackLock);

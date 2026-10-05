@@ -58,6 +58,37 @@ assert.ok(card.includes('<span class="badge-heat badge-hot">HOT</span>'), "the e
 assert.strictEqual((card.match(/>HOT</g) || []).length, 1, "heat is not repeated beside the vote count");
 assert.ok(card.includes('class="ticket-rate-value"'), "the latest change is the footer's primary annotation");
 assert.ok(card.includes('class="ticket-rate-caption"'), "the count context stays attached to the latest change");
+assert.ok(card.includes('<img src="https://example.com/sleeve.jpg" alt="" loading="lazy" />'),
+  "available deal images retain their decorative lazy-loaded markup");
+
+for (const discount of [0.1, 0.49, null, 0, -0.1]) {
+  assert.doesNotMatch(renderDealCard({ ...deal, discount_percentage: discount }), /class="ticket-discount"/,
+    "a discount that displays no positive whole percent does not create a zero-percent badge");
+}
+for (const [discount, label] of [[0.5, "-1%"], [70, "-70%"], [99.6, "-100%"]]) {
+  assert.ok(renderDealCard({ ...deal, discount_percentage: discount }).includes(
+    `<span class="ticket-discount">${label}</span>`,
+  ), "positive rounded discounts retain the existing badge format");
+}
+
+for (const imageUrl of [null, undefined, "", "   "]) {
+  const noImageCard = renderDealCard({ ...deal, image_url: imageUrl });
+  assert.doesNotMatch(noImageCard, /<img\b/, "missing images do not create a broken image element");
+  assert.match(noImageCard, /<div class="ticket-photo">\s*<\/div>/,
+    "the existing image stage remains present to preserve card dimensions");
+}
+
+for (const title of ["", "   \t\n", "\u00a0"]) {
+  const untitledCard = renderDealCard({ ...deal, title });
+  assert.match(untitledCard, /class="ticket-name">\s*Untitled deal\s*<\/a>/,
+    "blank deal titles leave a visible, named keyboard link");
+}
+const escapedTitleCard = renderDealCard({ ...deal, title: '  <Deals & "Offers">  ' });
+const carriageReturnIdCard = renderDealCard({ ...deal, thread_id: "a\rb" });
+assert.ok(carriageReturnIdCard.includes('data-thread-id="a&#13;b"'),
+  "carriage returns must survive HTML parsing so DOM IDs match the published snapshot");
+assert.ok(escapedTitleCard.includes('  &lt;Deals &amp; &quot;Offers&quot;&gt;  '),
+  "nonblank titles preserve their original text and escaping");
 
 const conditionedCard = renderDealCard({
   ...deal,
@@ -86,11 +117,6 @@ assert.match(
   css,
   /\.ticket-photo\s*\{[^}]*aspect-ratio:\s*16\s*\/\s*9;/s,
   "the card image stage uses the compact 16:9 layout",
-);
-assert.match(
-  css,
-  /\.ticket-ledger\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(0,\s*2fr\)\s+minmax\(0,\s*1fr\);/s,
-  "the ledger uses a fluid two-to-one split",
 );
 assert.match(
   css,

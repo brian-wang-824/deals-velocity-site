@@ -115,6 +115,34 @@ assert.equal(validated.parentVersion, null);
 assert.equal(validated.snapshot.count, 2);
 assert.equal(validated.state.snapshots.length, 2);
 
+const preciseHistory = validBody().state;
+preciseHistory.snapshots[0].scraped_at = "2026-07-18T12:13:16.123001Z";
+preciseHistory.snapshots[1].scraped_at = "2026-07-18T12:13:16.123999Z";
+assert.equal(validateCompactState(preciseHistory), preciseHistory);
+preciseHistory.snapshots.reverse();
+assert.throws(() => validateCompactState(preciseHistory), /strictly chronological/);
+preciseHistory.snapshots[1].scraped_at = "2026-07-18T12:13:16.123999000Z";
+assert.throws(() => validateCompactState(preciseHistory), /strictly chronological/);
+
+for (const threadId of ["a".repeat(128), "😀".repeat(65), "😀".repeat(128), "a".repeat(64) + "😀".repeat(64)]) {
+  const body = validBody();
+  body.snapshot.deals[0].thread_id = threadId;
+  const latestVotes = body.state.snapshots[body.state.snapshots.length - 1].votes;
+  delete latestVotes["101"];
+  latestVotes[threadId] = body.snapshot.deals[0].votes;
+  assert.equal(validateCompactState(body.state), body.state, "state IDs count Unicode code points");
+  assert.equal(validatePublicationBody(body).snapshot.deals[0].thread_id, threadId);
+}
+
+for (const threadId of ["", "a".repeat(129), "😀".repeat(129), "a".repeat(65) + "😀".repeat(64)]) {
+  const invalidState = validBody().state;
+  invalidState.snapshots[0].votes = { [threadId]: 1 };
+  assert.throws(() => validateCompactState(invalidState), /thread IDs must be non-empty strings/);
+  const invalidSnapshot = validBody();
+  invalidSnapshot.snapshot.deals[0].thread_id = threadId;
+  assert.throws(() => validatePublicationBody(invalidSnapshot), /thread_id must be a non-empty string/);
+}
+
 const validatedMomentum = validatePublicationBody(validBodyWithMomentum());
 assert.equal(validatedMomentum.snapshot.deals[0].momentum_story.sparkline_votes.length, 16);
 assert.equal(validatedMomentum.snapshot.deals[1].momentum_story.sparkline_votes[15], -1);
@@ -201,6 +229,12 @@ assert.throws(() => validatePublicationBody(extraBodyField), /request body has u
 const invalidParent = validBody();
 invalidParent.parent_version = "not-a-hash";
 assert.throws(() => validatePublicationBody(invalidParent), /parent_version must be null or/);
+
+for (const parent of [["a".repeat(64)], [["a".repeat(64)]], { value: "a".repeat(64) }]) {
+  const invalidParentType = validBody();
+  invalidParentType.parent_version = parent;
+  assert.throws(() => validatePublicationBody(invalidParentType), /parent_version must be null or/);
+}
 
 const childPublication = validBody();
 childPublication.parent_version = "a".repeat(64);
@@ -290,6 +324,25 @@ assert.equal(publicationMatches({
 }, metadata), false);
 assert.equal(publicationMatches({ ...metadata, scraped_at: metadata.scrapedAt }, metadata), false);
 
+const matchingRow = {
+  version: snapshotHash,
+  parent_version: null,
+  scraped_at: metadata.scrapedAt,
+  snapshot_path: paths.snapshotPath,
+  state_path: paths.statePath,
+  snapshot_sha256: snapshotHash,
+  state_sha256: stateHash,
+  deal_count: 2,
+};
+for (const timestamp of ["2026-07-18T12:13:16.858412000Z", "2026-07-18T06:13:16.858412-06:00", "2026-07-18T17:43:16.858412+05:30"]) {
+  assert.equal(publicationMatches({ ...matchingRow, scraped_at: timestamp }, metadata), true);
+  assert.equal(compactStateMatchesScrapedAt(validBody().state, timestamp), true);
+}
+for (const timestamp of ["2026-07-18T12:13:16.858413Z", "2026-07-18T12:13:16.858411999Z", "2026-02-30T12:13:16.858412Z", "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"]) {
+  assert.equal(publicationMatches({ ...matchingRow, scraped_at: timestamp }, metadata), false);
+  assert.equal(compactStateMatchesScrapedAt(validBody().state, timestamp), false);
+}
+
 const publications = Array.from({ length: 52 }, (_, index) => ({
   version: String(index),
   scraped_at: new Date(Date.UTC(2026, 6, 18, 0, index)).toISOString(),
@@ -300,6 +353,11 @@ assert.deepEqual(
   ["3", "2", "1"],
 );
 assert.deepEqual(expiredPublications(null), []);
+assert.deepEqual(expiredPublications([
+  { version: "older", scraped_at: "2026-07-18T12:13:16.123001Z" },
+  { version: "newer", scraped_at: "2026-07-18T06:13:16.123999-06:00" },
+  { version: "middle", scraped_at: "2026-07-18T12:13:16.123500Z" },
+], 1).map((row) => row.version), ["middle", "older"]);
 
 assert.equal(compactStateMatchesScrapedAt(validBody().state, "2026-07-18T12:13:16.858412+00:00"), true);
 assert.equal(compactStateMatchesScrapedAt(validBody().state, "2026-07-18T12:03:16Z"), false);

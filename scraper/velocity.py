@@ -9,10 +9,12 @@ bandwidth or storage growth.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from math import isfinite
 from typing import Optional
 
-from .momentum import build_momentum_story
+from .momentum import MAX_SAFE_INTEGER, build_momentum_story
 from .scraper import _parse_price_to_float
+from .timestamps import utc_timestamp_nanoseconds
 
 
 def _parse_iso(value: str) -> datetime:
@@ -32,7 +34,7 @@ def _calculate_discount_percentage(price: Optional[str], original_price: Optiona
     if price_float is None or original_float is None or original_float == 0:
         return None
     discount = ((original_float - price_float) / original_float) * 100
-    return round(discount, 1)
+    return round(discount, 1) if isfinite(discount) else None
 
 
 def compute_velocity(
@@ -46,6 +48,11 @@ def compute_velocity(
     delta_votes = current_votes - previous_votes
     delta_hours = _hours_between(previous_time, current_time)
     return round(delta_votes / delta_hours, 2)
+
+
+def _velocity_from_nanoseconds(current_votes: int, previous_votes: int, elapsed_nanoseconds: int) -> float:
+    delta_hours = max(elapsed_nanoseconds / 3_600_000_000_000, 1 / 60)
+    return round((current_votes - previous_votes) / delta_hours, 2)
 
 
 def _velocity_label(recent: Optional[float], lifetime: Optional[float]) -> Optional[str]:
@@ -83,29 +90,37 @@ def enrich_deals_with_velocity(
         return []
 
     current_time = _parse_iso(current_scraped_at)
-    thread_history: dict[str, list[tuple[datetime, int]]] = {}
+    current_nanoseconds = utc_timestamp_nanoseconds(current_scraped_at, current_time)
+    thread_history: dict[str, list[tuple[int, int]]] = {}
     for snapshot in snapshots:
         snapshot_time = _parse_iso(snapshot["scraped_at"])
+        snapshot_nanoseconds = utc_timestamp_nanoseconds(snapshot["scraped_at"], snapshot_time)
         for thread_id, votes in snapshot["votes"].items():
-            thread_history.setdefault(thread_id, []).append((snapshot_time, votes))
+            thread_history.setdefault(thread_id, []).append((snapshot_nanoseconds, votes))
 
     enriched: list[dict] = []
     for deal in current_deals:
         thread_id = deal["thread_id"]
         current_votes = deal["votes"]
-        observations = thread_history.get(thread_id, [(current_time, current_votes)])
+        observations = thread_history.get(thread_id, [(current_nanoseconds, current_votes)])
 
-        prior = [observation for observation in observations if observation[0] < current_time]
-        previous_time, previous_votes = prior[-1] if prior else (None, None)
-        first_time, first_votes = observations[0]
+        prior = [observation for observation in observations if observation[0] < current_nanoseconds]
+        previous_nanoseconds, previous_votes = prior[-1] if prior else (None, None)
+        first_nanoseconds, first_votes = observations[0]
 
-        recent_velocity = compute_velocity(current_votes, current_time, previous_votes, previous_time)
+        recent_velocity = (
+            _velocity_from_nanoseconds(current_votes, previous_votes, current_nanoseconds - previous_nanoseconds)
+            if previous_nanoseconds is not None
+            else None
+        )
         lifetime_velocity = (
-            compute_velocity(current_votes, current_time, first_votes, first_time)
-            if first_time < current_time
+            _velocity_from_nanoseconds(current_votes, first_votes, current_nanoseconds - first_nanoseconds)
+            if first_nanoseconds < current_nanoseconds
             else None
         )
         vote_delta = current_votes - previous_votes if previous_votes is not None else None
+        if vote_delta is not None and not -MAX_SAFE_INTEGER <= vote_delta <= MAX_SAFE_INTEGER:
+            vote_delta = None
         discount_percentage = _calculate_discount_percentage(deal.get("price"), deal.get("original_price"))
 
         enriched.append(

@@ -6,6 +6,7 @@
   :root {
     --ink: #1b1b1e;
     --ink-soft: #232327;
+    --heat-ink: #111114;
     --paper: #f3ead9;
     --photo-stage: #ffffff;
     --photo-stage-fade: rgba(228, 216, 192, 0.2);
@@ -54,6 +55,7 @@
   :focus-visible {
     outline: 3px solid var(--focus);
     outline-offset: 3px;
+    scroll-margin-block: 0.5rem;
   }
 }
 
@@ -257,9 +259,9 @@
   }
 
   .ticket-ledger {
-    display: grid;
+    display: flex;
+    flex-wrap: wrap;
     min-width: 0;
-    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
     gap: 0.75rem;
     padding-bottom: 0.7rem;
   }
@@ -271,11 +273,13 @@
 
   .ticket-ledger-copy {
     display: flex;
+    flex: 2 1 11rem;
     flex-direction: column;
   }
 
   .ticket-ledger-summary {
     display: flex;
+    flex: 1 1 8rem;
     flex-direction: column;
     align-items: flex-start;
     border-left: 1px solid var(--paper-line);
@@ -285,6 +289,8 @@
   .ticket-name {
     display: -webkit-box;
     overflow: hidden;
+    overflow-wrap: break-word;
+    overflow-wrap: anywhere;
     color: var(--ink);
     font-size: 0.95rem;
     font-weight: 600;
@@ -315,6 +321,15 @@
 
   .ticket-ledger-summary .ticket-price-row {
     width: 100%;
+  }
+
+  .ticket-price,
+  .ticket-reference-price,
+  .ticket-ledger-summary > .tally {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: break-word;
+    overflow-wrap: anywhere;
   }
 
   .ticket-price {
@@ -363,9 +378,13 @@
 
   .ticket-ledger-copy > .ticket-condition {
     align-self: flex-start;
+    min-width: 0;
+    max-width: 100%;
     margin-top: 0.45rem;
     border-left: 0;
     padding-left: 0;
+    overflow-wrap: break-word;
+    overflow-wrap: anywhere;
   }
 
   .ticket-ledger-copy > .ticket-condition + .ticket-source {
@@ -401,6 +420,7 @@
 
   .ticket-ledger-summary > .tally {
     margin-top: 0.65rem;
+    word-break: break-all;
   }
 
   .ticket-rate-row > .momentum-story {
@@ -421,6 +441,7 @@
   }
 
   .tally svg {
+    flex-shrink: 0;
     width: 1.15rem;
     height: 0.9rem;
   }
@@ -497,7 +518,7 @@
   .badge-on-fire {
     border-color: var(--ketchup);
     background: var(--ketchup);
-    color: var(--paper);
+    color: var(--heat-ink);
     box-shadow: 0 0 0.65rem rgba(232, 67, 47, 0.32);
   }
 
@@ -509,10 +530,9 @@
     background: linear-gradient(110deg, var(--ketchup) 0 42%, var(--mustard) 50%, var(--ketchup) 58% 100%);
     background-size: 240% 100%;
     padding: 0.7rem 1.75rem;
-    color: var(--paper);
+    color: var(--heat-ink);
     filter: drop-shadow(0 0 0.5rem rgba(232, 67, 47, 0.62));
     font-size: 0.72rem;
-    text-shadow: 0 1px 0 var(--ketchup-text);
     animation: inferno-arrive 520ms var(--ease-standard) both, inferno-shimmer 720ms 540ms var(--ease-standard) both;
   }
 
@@ -865,6 +885,16 @@ html.tv-display {
 
 .notification-dialog::backdrop {
   background: rgba(10, 10, 12, 0.78);
+}
+
+.notification-dialog[data-dialog-fallback] {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  margin: 0;
+  transform: translate(-50%, -50%);
+  overflow: auto;
+  z-index: 2;
 }
 
 .notification-dialog-shell {

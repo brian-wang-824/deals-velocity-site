@@ -672,6 +672,36 @@ async function testDeepAcceptedSnapshotStillPublishes() {
   assert.strictEqual(clonedCursor.value, "deep fixture complete");
 }
 
+function testJsonClonePreservesPrototypeNamedFields() {
+  const { cloneJsonCompatible, createFeatureSnapshotDescriptor, deepFreezeJson } = require("../public/app.js");
+  const source = JSON.parse('{"__proto__":{"polluted":"fixture"},"constructor":{"name":"fixture"},"nested":[{"__proto__":{"safe":true}},null,true,7,"text"]}');
+  const cloned = deepFreezeJson(cloneJsonCompatible(source));
+
+  assert.deepStrictEqual(cloned, source, "all JSON fields, including prototype names, survive cloning");
+  assert.strictEqual(Object.getPrototypeOf(cloned), Object.prototype);
+  assert.strictEqual(Object.getPrototypeOf(cloned.nested[0]), Object.prototype);
+  assert.strictEqual(cloned.polluted, undefined, "prototype data remains an own property");
+  assert.strictEqual(Object.prototype.polluted, undefined);
+  assert.notStrictEqual(cloned.__proto__, source.__proto__);
+  assert.notStrictEqual(cloned.nested, source.nested);
+  assert.ok(Object.isFrozen(cloned));
+  assert.ok(Object.isFrozen(cloned.__proto__));
+  assert.ok(Object.isFrozen(cloned.nested));
+  assert.ok(Object.isFrozen(cloned.nested[0].__proto__));
+
+  assert.ok(!Object.isFrozen(cloneJsonCompatible(source)), "standalone cloning remains mutable");
+  const descriptor = createFeatureSnapshotDescriptor({ scrapedAt: "2026-08-09T12:00:00Z", deals: [source] }, versionFor(99));
+  assert.deepStrictEqual(descriptor.deals[0], source);
+  assert.strictEqual(Object.getPrototypeOf(descriptor.deals[0]), Object.prototype);
+  assert.ok(Object.isFrozen(descriptor.deals[0]));
+  assert.ok(Object.isFrozen(descriptor.deals[0].__proto__));
+  assert.ok(Object.isFrozen(descriptor.deals[0].nested[0].__proto__));
+
+  const cyclic = {};
+  cyclic.self = cyclic;
+  assert.throws(() => cloneJsonCompatible(cyclic), /acyclic JSON/);
+}
+
 async function testReentrantOwnerNotificationsStayOrdered() {
   const scrapedAt = new Date(Date.now() - 5 * 60 * 1000).toISOString();
   const deal = publishedDeal(1);
@@ -791,6 +821,7 @@ async function main() {
   await testSnapshotApiContract();
   await testExternalViewContract();
   await testDeepAcceptedSnapshotStillPublishes();
+  testJsonClonePreservesPrototypeNamedFields();
   await testReentrantOwnerNotificationsStayOrdered();
   await testMaximumSnapshotPerformance();
   console.log("feature API contract tests passed");

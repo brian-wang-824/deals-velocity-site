@@ -83,11 +83,40 @@ function gzip(bytes: Uint8Array): Promise<Uint8Array> {
   return transformBytes(bytes, new CompressionStream("gzip"));
 }
 
-function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
-  return transformBytes(bytes, new DecompressionStream("gzip"));
+async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
+  if (bytes.byteLength > MAX_JSON_BYTES) throw new Error("Compressed state exceeds the storage size limit.");
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip")).getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > MAX_JSON_BYTES) {
+        try {
+          reader.cancel().catch(() => {});
+        } catch (_error) {
+          // Best-effort cancellation must not delay rejecting state or recovering an older version.
+        }
+        throw new Error("Decoded state exceeds the storage size limit.");
+      }
+      chunks.push(value);
+    }
+    const decoded = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+      decoded.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return decoded;
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 async function blobBytes(blob: Blob): Promise<Uint8Array> {
+  if (blob.size > MAX_JSON_BYTES) throw new HttpError(413, "Stored object exceeds the storage size limit.");
   return new Uint8Array(await blob.arrayBuffer());
 }
 
@@ -246,20 +275,50 @@ async function getState(): Promise<Response> {
   throw new Error("No valid retained deal state is available.");
 }
 
-async function publish(req: Request): Promise<Response> {
-  const contentType = req.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
-  if (contentType !== "application/json") throw new HttpError(415, "Content-Type must be application/json.");
+async function readPublicationBody(req: Request): Promise<unknown> {
   const contentLength = Number(req.headers.get("content-length") || "0");
   if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
     throw new HttpError(413, "Publication request is too large.");
   }
+  if (!req.body) throw new HttpError(400, "Request body must be valid JSON.");
 
-  let body: unknown;
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
   try {
-    body = await req.json();
-  } catch (_error) {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > MAX_REQUEST_BYTES) {
+        try {
+          reader.cancel().catch(() => {});
+        } catch (_error) {
+          // Best-effort cancellation must not delay the size rejection.
+        }
+        throw new HttpError(413, "Publication request is too large.");
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
     throw new HttpError(400, "Request body must be valid JSON.");
+  } finally {
+    reader.releaseLock();
   }
+}
+
+async function publish(req: Request): Promise<Response> {
+  const contentType = req.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (contentType !== "application/json") throw new HttpError(415, "Content-Type must be application/json.");
+  const body = await readPublicationBody(req);
   const { parentVersion, snapshot, state } = validatePublicationBody(body);
   const snapshotBytes = utf8Bytes(canonicalJson(snapshot));
   const stateBytes = utf8Bytes(canonicalJson(state));

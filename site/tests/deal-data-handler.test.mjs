@@ -100,7 +100,7 @@ function harness(options = {}) {
     },
   };
   const importedNames = Object.keys(logic);
-  new Function("createClient", ...importedNames, "Deno", "console", source)(
+  new Function("createClient", ...importedNames, "Deno", "console", "DecompressionStream", source)(
     () => client,
     ...importedNames.map((name) => logic[name]),
     {
@@ -112,6 +112,7 @@ function harness(options = {}) {
       serve: (callback) => { handler = callback; },
     },
     { error() {} },
+    options.decompressionStream || DecompressionStream,
   );
   return {
     objects, publications, firstStateUpload, releaseStateUpload,
@@ -129,6 +130,219 @@ function harness(options = {}) {
     },
   };
 }
+
+async function gzipBytes(bytes) {
+  return new Uint8Array(await new Response(
+    new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip")),
+  ).arrayBuffer());
+}
+
+async function retainState(app, version, scrapedAt, decoded, compressed) {
+  const path = `${version}.json.gz`;
+  app.objects.set(`deal-state/${path}`, compressed || await gzipBytes(decoded));
+  app.publications.set(version, {
+    version, scraped_at: scrapedAt, state_path: path,
+    state_sha256: await logic.sha256Hex(decoded),
+  });
+}
+
+function stateBytes(scrapedAt, size) {
+  const text = JSON.stringify({ schema_version: 1, snapshots: [{ scraped_at: scrapedAt, votes: { "1": 1 } }] });
+  return logic.utf8Bytes(text + " ".repeat(size ? size - text.length : 0));
+}
+
+async function oversizedCompressedState(decoded) {
+  const empty = await gzipBytes(new Uint8Array());
+  const content = await gzipBytes(decoded);
+  const emptyCount = Math.ceil(logic.MAX_JSON_BYTES / empty.byteLength);
+  const compressed = new Uint8Array(emptyCount * empty.byteLength + content.byteLength);
+  for (let index = 0; index < emptyCount; index += 1) compressed.set(empty, index * empty.byteLength);
+  compressed.set(content, emptyCount * empty.byteLength);
+  return compressed;
+}
+
+test("retained state permits exactly 2 MiB decoded and recovers past the next byte", async () => {
+  for (const extra of [0, 1]) {
+    const app = harness();
+    const newest = "a".repeat(64);
+    const older = "b".repeat(64);
+    const currentStamp = "2026-09-19T12:00:00Z";
+    const olderStamp = "2026-09-19T11:50:00Z";
+    await retainState(app, newest, currentStamp, stateBytes(currentStamp, logic.MAX_JSON_BYTES + extra));
+    await retainState(app, older, olderStamp, stateBytes(olderStamp));
+    const response = await app.getState();
+    assert.equal(response.status, 200);
+    const context = await response.json();
+    assert.equal(context.parent_version, newest, "recovery preserves the current compare-and-swap token");
+    assert.equal(context.state_version, extra ? older : newest);
+    assert.equal(context.state.snapshots[0].scraped_at, extra ? olderStamp : currentStamp);
+  }
+});
+
+test("retained state rejects oversized compressed objects and recovers an older valid state", async () => {
+  const app = harness();
+  const newest = "a".repeat(64);
+  const older = "b".repeat(64);
+  const currentStamp = "2026-09-19T12:00:00Z";
+  const olderStamp = "2026-09-19T11:50:00Z";
+  const decoded = stateBytes(currentStamp);
+  await retainState(app, newest, currentStamp, decoded, await oversizedCompressedState(decoded));
+  await retainState(app, older, olderStamp, stateBytes(olderStamp));
+  const response = await app.getState();
+  assert.equal(response.status, 200);
+  const context = await response.json();
+  assert.equal(context.parent_version, newest);
+  assert.equal(context.state_version, older);
+});
+
+test("immutable-state reuse rejects an existing compressed object beyond the size limit", async () => {
+  const app = harness();
+  const body = publicationBody();
+  const decoded = logic.utf8Bytes(logic.canonicalJson(body.state));
+  const paths = logic.buildObjectPaths(
+    body.snapshot.scraped_at,
+    await logic.sha256Hex(logic.utf8Bytes(logic.canonicalJson(body.snapshot))),
+    await logic.sha256Hex(decoded),
+  );
+  app.objects.set(`deal-state/${paths.statePath}`, await oversizedCompressedState(decoded));
+  assert.equal((await app.publish(body)).status, 413);
+  assert.equal(app.publications.size, 0, "an oversized existing object cannot be registered");
+});
+
+test("retained state cancels excessive decoded output and preserves recovery when cancellation throws", async () => {
+  for (const cancellationThrows of [false, true]) {
+    let calls = 0;
+    let pulls = 0;
+    let cancelled = false;
+    class TestDecompressionStream {
+      constructor() {
+        if (calls++) return new DecompressionStream("gzip");
+        return {
+          writable: new WritableStream(),
+          readable: new ReadableStream({
+            pull(controller) {
+              pulls += 1;
+              if (pulls <= 65) controller.enqueue(new Uint8Array(65536));
+              else controller.close();
+            },
+            cancel() {
+              cancelled = true;
+              if (cancellationThrows) throw new Error("Cancellation failed.");
+            },
+          }, { highWaterMark: 0 }),
+        };
+      }
+    }
+    const app = harness({ decompressionStream: TestDecompressionStream });
+    const newest = "a".repeat(64);
+    const older = "b".repeat(64);
+    const currentStamp = "2026-09-19T12:00:00Z";
+    const olderStamp = "2026-09-19T11:50:00Z";
+    await retainState(app, newest, currentStamp, stateBytes(currentStamp));
+    await retainState(app, older, olderStamp, stateBytes(olderStamp));
+    const response = await app.getState();
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).state_version, older);
+    assert.equal(cancelled, true);
+    assert.ok(pulls <= 34, "decompression stops near 2 MiB instead of consuming all decoded output");
+  }
+});
+
+test("immutable-state verification cancels excessive decoded output before registration", async () => {
+  let pulls = 0;
+  let cancelled = false;
+  class OversizedDecompressionStream {
+    constructor() {
+      return {
+        writable: new WritableStream(),
+        readable: new ReadableStream({
+          pull(controller) {
+            pulls += 1;
+            if (pulls <= 65) controller.enqueue(new Uint8Array(65536));
+            else controller.close();
+          },
+          cancel() { cancelled = true; },
+        }, { highWaterMark: 0 }),
+      };
+    }
+  }
+  const app = harness({ decompressionStream: OversizedDecompressionStream });
+  const body = publicationBody();
+  const decoded = logic.utf8Bytes(logic.canonicalJson(body.state));
+  const paths = logic.buildObjectPaths(
+    body.snapshot.scraped_at,
+    await logic.sha256Hex(logic.utf8Bytes(logic.canonicalJson(body.snapshot))),
+    await logic.sha256Hex(decoded),
+  );
+  app.objects.set(`deal-state/${paths.statePath}`, await gzipBytes(decoded));
+  assert.equal((await app.publish(body)).status, 409);
+  assert.equal(app.publications.size, 0);
+  assert.equal(cancelled, true);
+  assert.ok(pulls <= 34);
+});
+
+test("bounded state decoding settles before pending cancellation and ignores late rejection", async () => {
+  for (const rejectLater of [false, true]) {
+    for (const verifyExisting of [false, true]) {
+      let calls = 0;
+      let pulls = 0;
+      let cancelled = false;
+      let rejectCancellation;
+      const cancellation = new Promise((_resolve, reject) => { rejectCancellation = reject; });
+      class PendingCancellationDecompressionStream {
+        constructor() {
+          if (calls++) return new DecompressionStream("gzip");
+          return {
+            writable: new WritableStream(),
+            readable: new ReadableStream({
+              pull(controller) { pulls += 1; controller.enqueue(new Uint8Array(65536)); },
+              cancel() { cancelled = true; return cancellation; },
+            }, { highWaterMark: 0 }),
+          };
+        }
+      }
+      const app = harness({ decompressionStream: PendingCancellationDecompressionStream });
+      const newest = "a".repeat(64);
+      const older = "b".repeat(64);
+      let request;
+      if (verifyExisting) {
+        const body = publicationBody();
+        const decoded = logic.utf8Bytes(logic.canonicalJson(body.state));
+        const paths = logic.buildObjectPaths(
+          body.snapshot.scraped_at,
+          await logic.sha256Hex(logic.utf8Bytes(logic.canonicalJson(body.snapshot))),
+          await logic.sha256Hex(decoded),
+        );
+        app.objects.set(`deal-state/${paths.statePath}`, await gzipBytes(decoded));
+        request = app.publish(body);
+      } else {
+        const currentStamp = "2026-09-19T12:00:00Z";
+        const olderStamp = "2026-09-19T11:50:00Z";
+        await retainState(app, newest, currentStamp, stateBytes(currentStamp));
+        await retainState(app, older, olderStamp, stateBytes(olderStamp));
+        request = app.getState();
+      }
+      let deadline;
+      const response = await Promise.race([
+        request,
+        new Promise((_resolve, reject) => {
+          deadline = setTimeout(() => reject(new Error("State decoding waited for cancellation.")), 1000);
+        }),
+      ]).finally(() => clearTimeout(deadline));
+      assert.equal(response.status, verifyExisting ? 409 : 200);
+      if (verifyExisting) assert.equal(app.publications.size, 0);
+      else {
+        const context = await response.json();
+        assert.equal(context.parent_version, newest, "recovery retains the current lineage token");
+        assert.equal(context.state_version, older);
+      }
+      assert.equal(cancelled, true);
+      assert.ok(pulls <= 34, "decoded reading still stops at the size boundary");
+      if (rejectLater) rejectCancellation(new Error("Late decoded cancellation failure."));
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+});
 
 test("a lost registration response cannot delete durably published objects", async () => {
   const app = harness({ lostRegistrationResponse: true });

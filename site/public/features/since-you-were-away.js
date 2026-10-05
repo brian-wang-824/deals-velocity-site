@@ -42,7 +42,7 @@
     var hour = Number(match[4]);
     var minute = Number(match[5]);
     var second = Number(match[6]);
-    if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return null;
+    if (year < 1 || month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return null;
     var monthLengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     var leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
     if (leapYear) monthLengths[1] = 29;
@@ -267,7 +267,7 @@
       var exactGain = BigInt(votes) - BigInt(prior.votes);
       if (exactGain > BigInt(0)) {
         var sourceDeal = currentSnapshot.deals[index];
-        var title = typeof sourceDeal.title === "string" && sourceDeal.title.length > 0
+        var title = typeof sourceDeal.title === "string" && sourceDeal.title.trim().length > 0
           ? sourceDeal.title
           : "Untitled deal";
         var url = typeof sourceDeal.url === "string" && sourceDeal.url.length > 0
@@ -601,7 +601,8 @@
             moverLinks[mover.threadId] = title;
           }
           item.appendChild(title);
-          item.appendChild(createElement(documentObject, "strong", "since-away-mover-gain", "+" + mover.gain + " votes"));
+          var voteWord = String(mover.gain) === "1" ? " vote" : " votes";
+          item.appendChild(createElement(documentObject, "strong", "since-away-mover-gain", "+" + mover.gain + voteWord));
           moverList.appendChild(item);
         });
         movers.appendChild(moverHeading);
@@ -634,6 +635,7 @@
     var logger = settings.logger || { error: function ignoreError() {} };
     var disabled = false;
     var latestSnapshot = null;
+    var latestVisibleSnapshot = null;
     var hiddenSnapshotPending = false;
     var wasHidden = documentObject && documentObject.visibilityState === "hidden";
     var returnCutoffMs = null;
@@ -741,9 +743,10 @@
     }
     function queueAcknowledgement(snapshot, mode) {
       hasQueuedVisibleAcknowledgement = true;
+      var acknowledgedAtMs = now();
       pending = pending.then(function runAcknowledgement() {
         if (disabled) return null;
-        return storage.acknowledge(snapshot, now()).then(function acknowledged(outcome) {
+        return storage.acknowledge(snapshot, acknowledgedAtMs).then(function acknowledged(outcome) {
           handleAcknowledgement(outcome, snapshot, mode);
           return outcome;
         });
@@ -763,10 +766,12 @@
         hiddenSnapshotPending = true;
         return;
       }
+      latestVisibleSnapshot = snapshot;
       var mode = hasQueuedVisibleAcknowledgement ? "poll" : "initial";
       if (returnCutoffMs !== null) {
         // Background polling may be suspended; only pre-return publications count as unseen data.
-        if (mode === "poll" && Date.parse(snapshot.scrapedAt) <= returnCutoffMs) mode = "return";
+        var returnCutoffKey = utcComparisonKey(new Date(returnCutoffMs).toISOString());
+        if (mode === "poll" && utcComparisonKey(snapshot.scrapedAt) <= returnCutoffKey) mode = "return";
         returnCutoffMs = null;
       }
       queueAcknowledgement(snapshot, mode);
@@ -774,12 +779,15 @@
     function handleVisibilityChange() {
       if (disabled) return;
       if (isHidden()) {
+        // The last displayed count was visible until departure, even when polling found no new version.
+        if (!wasHidden && latestVisibleSnapshot) queueAcknowledgement(latestVisibleSnapshot, "poll");
         wasHidden = true;
         returnCutoffMs = null;
         return;
       }
       if (!wasHidden) return;
       wasHidden = false;
+      latestVisibleSnapshot = latestSnapshot;
       returnCutoffMs = now();
       if (!hiddenSnapshotPending || !latestSnapshot) return;
       hiddenSnapshotPending = false;
@@ -813,18 +821,19 @@
     var documentObject = root.document;
     if (!documentObject || documentObject.getElementById("since-away-briefing")) return null;
     var application = root.DealsVelocityApp;
-    if (!application || !root.indexedDB) {
-      try {
-        root.console.error("Since You Were Away is unavailable because IndexedDB or the feature API is missing.");
-      } catch (_error) {
-        // A missing optional feature must not interrupt the page.
-      }
-      return null;
-    }
     var controller = null;
     try {
+      var indexedDb = application ? root.indexedDB : null;
+      if (!application || !indexedDb) {
+        try {
+          root.console.error("Since You Were Away is unavailable because IndexedDB or the feature API is missing.");
+        } catch (_error) {
+          // A missing optional feature must not interrupt the page.
+        }
+        return null;
+      }
       injectStylesheet(documentObject);
-      var storage = createIndexedDbBaselineStore(root.indexedDB, {
+      var storage = createIndexedDbBaselineStore(indexedDb, {
         onFatal: function handleFatalStorageError(error) {
           if (controller) controller.disable(error);
         },

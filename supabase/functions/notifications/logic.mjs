@@ -26,6 +26,9 @@ function decodedPushKey(value, length) {
 }
 
 export function validPushSubscription(subscription) {
+  const expirationTime = subscription?.expirationTime;
+  if (expirationTime !== undefined && expirationTime !== null &&
+      (!Number.isSafeInteger(expirationTime) || expirationTime < 0)) return false;
   const endpoint = subscription?.endpoint;
   if (typeof endpoint !== "string" || endpoint.length > 4096 || /[\u0000-\u0020\u007f\\]/.test(endpoint)) return false;
   let url;
@@ -113,6 +116,11 @@ export function isJsonbCompatibleText(value) {
     }
   }
   return true;
+}
+
+function postgresCompatibleText(value) {
+  // Unicode mode leaves valid astral pairs intact while matching lone surrogates.
+  return typeof value === "string" ? value.replace(/\u0000|[\uD800-\uDFFF]/gu, "\uFFFD") : value;
 }
 
 function jsonbSeparatorWhitespace(value) {
@@ -225,25 +233,43 @@ export function parseSimplePriceCents(value) {
   return Number.isSafeInteger(cents) && cents >= 0 ? cents : null;
 }
 
-export function remoteRuleMatchesDeal(rule, deal) {
-  const title = normalizeRadarText(deal?.title);
-  const store = normalizeRadarText(deal?.store);
-  if (rule.keywords.length && !rule.keywords.some((term) => title.includes(normalizeRadarText(term)))) return false;
-  if (rule.stores.length && !rule.stores.some((term) => store === normalizeRadarText(term))) return false;
-  if (rule.excludeTerms.some((term) => {
-    const normalized = normalizeRadarText(term);
-    return title.includes(normalized) || store.includes(normalized);
-  })) return false;
+function prepareRadarRule(rule) {
+  return {
+    keywords: rule.keywords.map(normalizeRadarText),
+    stores: rule.stores.map(normalizeRadarText),
+    excludeTerms: rule.excludeTerms.map(normalizeRadarText),
+    maxSimplePriceCents: rule.maxSimplePriceCents,
+    minDiscountTenths: rule.minDiscountTenths,
+    notifyAt: rule.notifyAt,
+  };
+}
+
+function prepareRadarDeal(deal, needsPrice) {
+  return {
+    title: normalizeRadarText(deal?.title),
+    store: normalizeRadarText(deal?.store),
+    price: needsPrice ? parseSimplePriceCents(deal?.price) : null,
+    discount: deal?.discount_percentage,
+  };
+}
+
+function preparedRuleMatchesDeal(rule, deal) {
+  if (rule.keywords.length && !rule.keywords.some((term) => deal.title.includes(term))) return false;
+  if (rule.stores.length && !rule.stores.includes(deal.store)) return false;
+  if (rule.excludeTerms.some((term) => deal.title.includes(term) || deal.store.includes(term))) return false;
   if (rule.maxSimplePriceCents !== null) {
-    const price = parseSimplePriceCents(deal?.price);
-    if (price === null || price > rule.maxSimplePriceCents) return false;
+    if (deal.price === null || deal.price > rule.maxSimplePriceCents) return false;
   }
   if (rule.minDiscountTenths !== null) {
-    const discount = deal?.discount_percentage;
+    const discount = deal.discount;
     if (typeof discount !== "number" || !Number.isFinite(discount) ||
         Math.round(discount * 10) < rule.minDiscountTenths) return false;
   }
   return true;
+}
+
+export function remoteRuleMatchesDeal(rule, deal) {
+  return preparedRuleMatchesDeal(prepareRadarRule(rule), prepareRadarDeal(deal, rule.maxSimplePriceCents !== null));
 }
 
 export function matchingRadarRuleCount(deal, remoteEnvelope) {
@@ -289,15 +315,22 @@ function boundedHeatLabel(deal) {
 export function notificationPayload(deal, metadata = {}) {
   const heat = boundedHeatLabel(deal);
   const source = sourceMetadata(metadata.source, metadata.matched_rule_count);
+  const defaultIcon = "/icons/app-icon-192.png";
   const normal = {
-    title: `${heat.toUpperCase()}: ${deal?.title || "Order Up!"}`,
-    body: notificationBody(deal || {}),
-    url: deal?.url || "/",
-    tag: `${String(deal?.thread_id || "deal")}:${heat}`,
-    icon: deal?.image_url || "/icons/app-icon-192.png",
+    title: postgresCompatibleText(`${heat.toUpperCase()}: ${deal?.title || "Order Up!"}`),
+    body: postgresCompatibleText(notificationBody(deal || {})),
+    url: postgresCompatibleText(deal?.url || "/"),
+    tag: postgresCompatibleText(`${String(deal?.thread_id || "deal")}:${heat}`),
+    icon: postgresCompatibleText(deal?.image_url || defaultIcon),
     ...source,
   };
   if (payloadByteLength(normal) <= MAX_PUSH_PAYLOAD_BYTES) return normal;
+
+  // Optional image metadata should not displace the deal text or destination.
+  const normalWithoutImage = { ...normal, icon: defaultIcon };
+  if (normal.icon !== defaultIcon && payloadByteLength(normalWithoutImage) <= MAX_PUSH_PAYLOAD_BYTES) {
+    return normalWithoutImage;
+  }
 
   const genericBody = source.source === "threshold"
     ? "Tap to view this deal." : "Keep Tabs found a match.";
@@ -308,10 +341,15 @@ export function notificationPayload(deal, metadata = {}) {
   };
   if (payloadByteLength(generic) <= MAX_PUSH_PAYLOAD_BYTES) return generic;
 
+  const genericWithoutImage = { ...generic, icon: defaultIcon };
+  if (generic.icon !== defaultIcon && payloadByteLength(genericWithoutImage) <= MAX_PUSH_PAYLOAD_BYTES) {
+    return genericWithoutImage;
+  }
+
   const bounded = {
     ...generic,
     url: "/",
-    icon: "/icons/app-icon-192.png",
+    icon: defaultIcon,
     tag: `deal-alert:${heat}`,
   };
   if (payloadByteLength(bounded) <= MAX_PUSH_PAYLOAD_BYTES) return bounded;
@@ -319,21 +357,41 @@ export function notificationPayload(deal, metadata = {}) {
 }
 
 export function deliveriesForTransitions(transitions, subscriptions) {
+  if (!transitions.length) return [];
+  // Preparation is local to this call because callers may mutate their inputs between observations.
+  const preparedSubscriptions = subscriptions.map((subscription) => ({
+    subscription,
+    rules: subscription.radar_rules && Array.isArray(subscription.radar_rules.rules)
+      ? subscription.radar_rules.rules.map(prepareRadarRule) : [],
+  }));
+  const needsPrice = preparedSubscriptions.some((entry) => entry.rules.some((rule) => rule.maxSimplePriceCents !== null));
   const deliveries = [];
   for (const deal of transitions) {
     const velocityLabel = String(deal.velocity_label || "");
     const threadId = String(deal.thread_id);
-    for (const subscription of subscriptions) {
+    let preparedDeal = null;
+    const payloads = new Map();
+    for (const { subscription, rules } of preparedSubscriptions) {
       const broadMatch = Array.isArray(subscription.thresholds) &&
         subscription.thresholds.includes(velocityLabel);
-      const radarCount = matchingRadarRuleCount(deal, subscription.radar_rules);
+      let radarCount = 0;
+      for (const rule of rules) {
+        if (!rule.notifyAt.includes(velocityLabel)) continue;
+        if (!preparedDeal) preparedDeal = prepareRadarDeal(deal, needsPrice);
+        if (preparedRuleMatchesDeal(rule, preparedDeal)) radarCount += 1;
+      }
+      radarCount = Math.min(radarCount, 5);
       if (!broadMatch && !radarCount) continue;
       const source = broadMatch && radarCount ? "both" : radarCount ? "radar" : "threshold";
+      const payloadKey = `${source}:${radarCount}`;
+      if (!payloads.has(payloadKey)) {
+        payloads.set(payloadKey, notificationPayload(deal, { source, matched_rule_count: radarCount }));
+      }
       deliveries.push({
         subscription_id: subscription.id,
         thread_id: threadId,
         velocity_label: velocityLabel,
-        payload: notificationPayload(deal, { source, matched_rule_count: radarCount }),
+        payload: { ...payloads.get(payloadKey) },
         status: "pending",
         attempts: 0,
       });
@@ -360,9 +418,10 @@ export function classifyPushError(error) {
       retry: false,
     };
   }
+  // Omit a surrogate pair split by the code-unit cap after making diagnostics database-safe.
   return {
     status: DELIVERY_STATUS.FAILED_TRANSIENT,
-    errorMessage: String(error?.message || error).slice(0, 1000),
+    errorMessage: postgresCompatibleText(String(error?.message || error)).slice(0, 1000).replace(/[\uD800-\uDBFF]$/, ""),
     deleteSubscription: false,
     retry: true,
   };
@@ -383,7 +442,11 @@ export async function readBoundedJsonRequest(request, maximumBytes = MAX_SUBSCRI
       if (done) break;
       length += value.byteLength;
       if (length > maximumBytes) {
-        await reader.cancel();
+        try {
+          reader.cancel().catch(() => {});
+        } catch (_error) {
+          // Best-effort cancellation must not delay the size rejection.
+        }
         return { ok: false, status: 413, code: "request_too_large" };
       }
       chunks.push(value);
@@ -402,16 +465,49 @@ export async function readBoundedJsonRequest(request, maximumBytes = MAX_SUBSCRI
   }
 }
 
+function timestampForOrdering(value) {
+  if (typeof value !== "string") return null;
+  const parts = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(?:Z|[+-]\d{2}:\d{2})$/i.exec(value);
+  if (!parts || value.startsWith("0000-")) return null;
+  const calendarTime = Date.parse(`${parts[1]}Z`);
+  if (!Number.isFinite(calendarTime) || new Date(calendarTime).toISOString().slice(0, 19) !== parts[1]) return null;
+  const milliseconds = Date.parse(value);
+  if (!Number.isFinite(milliseconds)) return null;
+  const utcYear = new Date(milliseconds).getUTCFullYear();
+  if (utcYear < 1 || utcYear > 9999) return null;
+  // Python and PostgreSQL preserve fractional precision beyond Date's milliseconds.
+  return { milliseconds, remainder: parts[2] ? parts[2].padEnd(9, "0").slice(3, 9) : "000000" };
+}
+
+const CONSUMED_NOTIFICATION_TEXT_FIELDS = ["thread_id", "velocity_label", "title", "store", "price", "url", "image_url"];
+
+export function validNotificationSnapshot(snapshot) {
+  return isPlainObject(snapshot) && timestampForOrdering(snapshot.scraped_at) !== null &&
+    Array.isArray(snapshot.deals) && snapshot.deals.every((deal) => isPlainObject(deal) &&
+      CONSUMED_NOTIFICATION_TEXT_FIELDS.every((field) => deal[field] === null || typeof deal[field] !== "object") &&
+      (typeof deal.velocity_label !== "string" || isJsonbCompatibleText(deal.velocity_label)));
+}
+
 export async function processNotificationSnapshot(snapshot, dependencies) {
-  const currentDeals = snapshot.deals.filter((deal) => String(deal.thread_id || ""));
+  const currentDeals = snapshot.deals.filter((deal) => {
+    const threadId = String(deal.thread_id || "");
+    // Omit identities that cannot be persisted losslessly, preserving the public ID contract.
+    return threadId && isJsonbCompatibleText(threadId);
+  });
   let queued = 0;
 
   if (currentDeals.length) {
     const threadIds = currentDeals.map((deal) => String(deal.thread_id));
     const priorRows = await dependencies.loadHeatState(threadIds);
-    const priorByThread = new Map(priorRows.map((row) => [row.thread_id, row.velocity_label]));
-    const transitions = currentDeals.filter((deal) =>
-      enteredHigherHeat(priorByThread.get(String(deal.thread_id)), String(deal.velocity_label || ""))
+    const priorByThread = new Map(priorRows.map((row) => [row.thread_id, row]));
+    const snapshotTime = timestampForOrdering(snapshot.scraped_at);
+    const freshDeals = currentDeals.filter((deal) => {
+      const priorTime = timestampForOrdering(priorByThread.get(String(deal.thread_id))?.observed_at);
+      return !priorTime || snapshotTime && (snapshotTime.milliseconds > priorTime.milliseconds ||
+        snapshotTime.milliseconds === priorTime.milliseconds && snapshotTime.remainder > priorTime.remainder);
+    });
+    const transitions = freshDeals.filter((deal) =>
+      enteredHigherHeat(priorByThread.get(String(deal.thread_id))?.velocity_label, String(deal.velocity_label || ""))
     );
     const subscriptions = transitions.length ? await dependencies.loadActiveSubscriptions() : [];
     const deliveries = deliveriesForTransitions(transitions, subscriptions);
@@ -420,7 +516,7 @@ export async function processNotificationSnapshot(snapshot, dependencies) {
       await dependencies.enqueueDeliveries(deliveries);
       queued = deliveries.length;
     }
-    await dependencies.advanceHeatState(currentDeals, snapshot.scraped_at);
+    if (freshDeals.length) await dependencies.advanceHeatState(freshDeals, snapshot.scraped_at);
   }
 
   let sent = 0;

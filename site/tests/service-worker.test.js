@@ -156,11 +156,63 @@ async function testNotificationClick() {
   assert.deepEqual(harness.openedUrls, ["/clicked-deal", "/"]);
 }
 
+async function testBoundedPublisherPayloadPreservesUnicodeDealDisplayAndClick() {
+  const { validatePublicationBody } = await import("../../supabase/functions/deal-data/logic.mjs");
+  const { notificationPayload, payloadByteLength, MAX_PUSH_PAYLOAD_BYTES } =
+    await import("../../supabase/functions/notifications/logic.mjs");
+  const threadId = "\u{1f6d2}".repeat(128);
+  const stamp = "2026-07-18T13:00:00Z";
+  const deal = {
+    thread_id: threadId, title: "Café \u{1f6d2} USB Cable", url: "https://slickdeals.net/f/1", store: "店",
+    price: "$10", original_price: null, discount_percentage: null, votes: 10, comments: 0, views: 0,
+    posted_label: null, posted_time: stamp, posted_time_source: "card", found_by: null, is_new: false,
+    image_url: "https://images.example.test/preview?token=" + "x".repeat(5000),
+    recent_velocity: 12, lifetime_velocity: 12, vote_delta: 6, velocity_label: "hot",
+    momentum_story: { sparkline_votes: Array(15).fill(null).concat(10) },
+  };
+  validatePublicationBody({
+    parent_version: null,
+    snapshot: { scraped_at: stamp, count: 1, deals: [deal] },
+    state: { schema_version: 1, snapshots: [{ scraped_at: stamp, votes: { [threadId]: 10 } }] },
+  });
+  const metadata = { source: "both", matched_rule_count: 2 };
+  const exactByteDeal = { ...deal, image_url: null, title: "Café \u{1f6d2} \"" };
+  exactByteDeal.title += "x".repeat(MAX_PUSH_PAYLOAD_BYTES - payloadByteLength(notificationPayload(exactByteDeal, metadata)));
+  const variants = [
+    { deal, title: `HOT: ${deal.title}`, body: "店 · $10" },
+    { deal: { ...deal, title: "\u{1f6d2}".repeat(1000) }, title: "HOT: Order Up!", body: "Keep Tabs found a match." },
+    { deal: exactByteDeal, title: `HOT: ${exactByteDeal.title}`, body: "店 · $10" },
+  ];
+  for (const variant of variants) {
+    const payload = notificationPayload(variant.deal, metadata);
+    assert.ok(payloadByteLength(payload) <= MAX_PUSH_PAYLOAD_BYTES);
+    const harness = createWorkerHarness();
+    const notification = await dispatchPush(harness, {
+      json() { return JSON.parse(JSON.stringify(payload)); },
+    });
+    assert.equal(notification.title, variant.title);
+    assert.equal(notification.options.body, variant.body);
+    assert.equal(notification.options.icon, "/icons/app-icon-192.png");
+    assert.equal(notification.options.tag, `${threadId}:hot`);
+    assert.equal(notification.options.data.url, deal.url);
+    let pending;
+    let closed = 0;
+    harness.listeners.notificationclick({
+      notification: { close() { closed += 1; }, data: notification.options.data },
+      waitUntil(promise) { pending = promise; },
+    });
+    await pending;
+    assert.equal(closed, 1);
+    assert.deepEqual(harness.openedUrls, [deal.url]);
+  }
+}
+
 (async function run() {
   await testValidPushPayload();
   await testInvalidPushPayloadsUseFallback();
   await testWrongTypedFieldsUseFallbacks();
   await testNotificationClick();
+  await testBoundedPublisherPayloadPreservesUnicodeDealDisplayAndClick();
   console.log("service worker tests passed");
 })().catch((error) => {
   console.error(error);

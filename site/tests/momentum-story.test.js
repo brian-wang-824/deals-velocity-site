@@ -1,6 +1,7 @@
 const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
+const vm = require("vm");
 
 const FEATURE_PATH = path.resolve(__dirname, "../public/features/momentum-story.js");
 const CSS_PATH = path.resolve(__dirname, "../public/features/momentum-story.css");
@@ -429,6 +430,40 @@ function testInstallTracksCoreRerendersWithoutRequests() {
 }
 
 
+function testExtremeIntervalTitlesStayExact() {
+  const maximum = Number.MAX_SAFE_INTEGER;
+  const cases = [
+    [-maximum + 1, maximum, "+18014398509481981"],
+    [maximum, -maximum + 1, "-18014398509481981"],
+    [-maximum, maximum, "+18014398509481982"],
+    [0, maximum, "+9007199254740991"],
+  ];
+  for (const [previous, current, label] of cases) {
+    const series = Array(14).fill(null).concat([previous, current]);
+    const model = momentum.buildChartModel(series);
+    assert.ok(model, "valid extreme cumulative tallies retain their chart");
+    assert.ok(momentum.accessibleTitle(model).includes("changed by " + label + " tallies"),
+      "the accessible interval gain must not round a safe pair's exact difference");
+    const grid = new FakeElement("main");
+    grid.appendChild(ticket("extreme"));
+    momentum.enhanceRenderedCards(grid, descriptor("e".repeat(64), [deal("extreme", current, series)]), new FakeDocument(grid));
+    const chart = grid.children[0].querySelector(".momentum-story");
+    assert.ok(chart);
+    assert.ok(descendants(chart, "title")[0].textContent.includes(label + " tallies"));
+    descendants(chart, "path").forEach((element) => assert.doesNotMatch(element.getAttribute("d"), /NaN|Infinity/));
+  }
+
+  const context = { module: { exports: {} }, BigInt: undefined };
+  vm.runInNewContext(fs.readFileSync(FEATURE_PATH, "utf8"), context);
+  const legacy = context.module.exports;
+  const legacySeries = Array(14).fill(null).concat([-maximum + 1, maximum]);
+  assert.match(legacy.accessibleTitle(legacy.buildChartModel(legacySeries)), /changed by about \+18014398509481980 tallies/,
+    "a browser without exact large-integer arithmetic describes the plotted difference as approximate");
+  assert.doesNotMatch(legacy.accessibleTitle(legacy.buildChartModel(Array(14).fill(null).concat([1, 2]))), /about/,
+    "ordinary interval gains remain exact in legacy browsers");
+}
+
+
 function testStaticAssetsRemainCompactAndNoninteractive() {
   const source = fs.readFileSync(FEATURE_PATH, "utf8");
   const css = fs.readFileSync(CSS_PATH, "utf8");
@@ -451,5 +486,6 @@ function testStaticAssetsRemainCompactAndNoninteractive() {
 testLocalValidationAndGeometry();
 testAccessibleTextFreeRenderingAndIdempotence();
 testInstallTracksCoreRerendersWithoutRequests();
+testExtremeIntervalTitlesStayExact();
 testStaticAssetsRemainCompactAndNoninteractive();
 console.log("Momentum Story tests passed");

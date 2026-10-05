@@ -12,6 +12,7 @@ import {
   normalizeThresholds,
   PUSH_DELIVERY_OPTIONS,
   processNotificationSnapshot,
+  validNotificationSnapshot,
   validPushSubscription,
   validateRemoteRadarEnvelope,
 } from "./logic.mjs";
@@ -35,6 +36,24 @@ function thresholds(value: unknown): string[] {
   return normalizeThresholds(value);
 }
 
+function validCredentialTypes(body: any): boolean {
+  return [body.installationId, body.managementSecret].every((value) =>
+    value === undefined || value === null || typeof value === "string"
+  );
+}
+
+async function validEncryptionPublicKey(encodedKey: string): Promise<boolean> {
+  const rawKey = Uint8Array.from(atob(encodedKey.replace(/-/g, "+").replace(/_/g, "/")),
+    (character) => character.charCodeAt(0));
+  try {
+    await crypto.subtle.importKey("raw", rawKey, { name: "ECDH", namedCurve: "P-256" }, false, []);
+    return true;
+  } catch (error) {
+    if ((error as any)?.name === "DataError") return false;
+    throw error;
+  }
+}
+
 async function sha256(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -49,6 +68,7 @@ async function authenticate(installationId: string, managementSecret: string) {
   if (!installationId || !managementSecret) return null;
   const { data, error } = await supabase.from("push_subscriptions").select("*")
     .eq("installation_id", installationId).maybeSingle();
+  if (error?.code === "22P02") return null;
   if (error) throw error;
   if (!data || data.management_secret_hash !== await sha256(managementSecret)) return null;
   return data;
@@ -58,6 +78,7 @@ async function installationExists(installationId: string): Promise<boolean> {
   if (!installationId) return false;
   const { data, error } = await supabase.from("push_subscriptions").select("id")
     .eq("installation_id", installationId).maybeSingle();
+  if (error?.code === "22P02") return false;
   if (error) throw error;
   return Boolean(data);
 }
@@ -65,6 +86,9 @@ async function installationExists(installationId: string): Promise<boolean> {
 async function subscribe(req: Request, body: any) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return response({ ok: false, error: "Request body must be an object." }, 400);
+  }
+  if (!validCredentialTypes(body)) {
+    return response({ error: "Invalid installation credentials.", code: "invalid_installation_credentials" }, 400);
   }
   const selected = thresholds(body.thresholds);
   const radarWasProvided = Object.prototype.hasOwnProperty.call(body, "radarRules");
@@ -81,6 +105,9 @@ async function subscribe(req: Request, body: any) {
   }
   const subscription = body.subscription;
   if (!validPushSubscription(subscription)) {
+    return response({ error: "Invalid push subscription." }, 400);
+  }
+  if (!await validEncryptionPublicKey(subscription.keys.p256dh)) {
     return response({ error: "Invalid push subscription." }, 400);
   }
 
@@ -142,6 +169,9 @@ async function subscribe(req: Request, body: any) {
 }
 
 async function disable(body: any) {
+  if (!validCredentialTypes(body)) {
+    return response({ error: "Invalid installation credentials.", code: "invalid_installation_credentials" }, 400);
+  }
   const existing = await authenticate(body.installationId, body.managementSecret);
   if (!existing) {
     if (body.installationId && !await installationExists(body.installationId)) {
@@ -233,11 +263,27 @@ async function sendDelivery(delivery: any): Promise<boolean> {
   return false;
 }
 
+function heatStateFilterValue(threadIds: string[]): string {
+  // PostgREST quoted values escape quotes and backslashes, preserving literal controls.
+  return "(" + threadIds.map((threadId) =>
+    '"' + threadId.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"'
+  ).join(",") + ")";
+}
+
 async function loadHeatState(threadIds: string[]) {
-  const { data, error } = await supabase.from("deal_heat_state")
-    .select("thread_id,velocity_label").in("thread_id", threadIds);
-  if (error) throw error;
-  return data || [];
+  const rows = [];
+  const threadFilter = heatStateFilterValue(threadIds);
+  let afterThreadId: string | null = null;
+  while (true) {
+    let query = supabase.from("deal_heat_state")
+      .select("thread_id,velocity_label,observed_at").filter("thread_id", "in", threadFilter).order("thread_id").limit(500);
+    if (afterThreadId !== null) query = query.gt("thread_id", afterThreadId);
+    const { data, error } = await query;
+    if (error) throw error;
+    if (!data?.length) return rows;
+    rows.push(...data);
+    afterThreadId = data[data.length - 1].thread_id;
+  }
 }
 
 async function loadActiveSubscriptions() {
@@ -289,7 +335,7 @@ async function processSnapshot(req: Request, body: any) {
   if (req.headers.get("x-scrape-secret") !== Deno.env.get("SCRAPE_DISPATCH_SECRET")) {
     return response({ error: "Unauthorized." }, 401);
   }
-  if (!Array.isArray(body.deals) || !body.scraped_at) return response({ error: "Invalid snapshot." }, 400);
+  if (!validNotificationSnapshot(body)) return response({ error: "Invalid snapshot." }, 400);
   webpush.setVapidDetails(
     Deno.env.get("VAPID_SUBJECT") || "mailto:admin@example.com",
     Deno.env.get("VAPID_PUBLIC_KEY")!, Deno.env.get("VAPID_PRIVATE_KEY")!,

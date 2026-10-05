@@ -9,6 +9,15 @@
   var API_TIMEOUT_MS = Number(config.apiTimeoutMs) > 0 ? Number(config.apiTimeoutMs) : 15000;
   var dialog = document.getElementById("notification-settings");
   var openButton = document.getElementById("notification-settings-button");
+  var closeButton = document.querySelector(".notification-close");
+  var nativeDialog = typeof dialog.showModal === "function" && typeof dialog.close === "function";
+  var dialogReturnFocus = openButton;
+  var fallbackBackground = null;
+  if (!nativeDialog) {
+    dialog.hidden = true;
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("data-dialog-fallback", "");
+  }
   var enableButton = document.getElementById("notification-enable");
   var disableButton = document.getElementById("notification-disable");
   var status = document.getElementById("notification-status");
@@ -26,6 +35,7 @@
   var NOTIFICATION_LOCK_NAME = "deal-alert-notification-sync-v1";
   var MAX_RADAR_ENVELOPE_BYTES = 8 * 1024;
   var MAX_SUBSCRIBE_REQUEST_BYTES = 32 * 1024;
+  var MAX_API_RESPONSE_BYTES = 32 * 1024;
   var EMPTY_RADAR_RULES = { version: 1, rules: [] };
   var RADAR_RULE_KEYS = [
     "excludeTerms", "id", "keywords", "maxSimplePriceCents", "minDiscountTenths",
@@ -215,7 +225,7 @@
         : intent && intent.state === "error" ? "error" : "pending";
     return deepFreeze({
       supported: isSupported(),
-      permission: typeof Notification === "undefined" ? "unsupported" : Notification.permission,
+      permission: notificationPermission(),
       enrolled: Boolean(readInstallation()) && !(intent && intent.kind === "disable"),
       busy: userActionInProgress,
       broadThresholds: desiredThresholds(),
@@ -257,7 +267,15 @@
   }
 
   function isSupported() {
-    return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+    try {
+      return Boolean(navigator.serviceWorker) && "PushManager" in window && "Notification" in window;
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  function notificationPermission() {
+    return typeof Notification === "undefined" ? "unsupported" : Notification.permission;
   }
 
   function isIos() {
@@ -280,10 +298,15 @@
     return ALLOWED_THRESHOLDS.filter(function (value) { return values.indexOf(value) !== -1; });
   }
 
+  function validCredentialStrings(installationId, managementSecret) {
+    return typeof installationId === "string" && installationId.length > 0 &&
+      typeof managementSecret === "string" && managementSecret.length > 0;
+  }
+
   function readStoredCredentials(key) {
     try {
       var value = JSON.parse(localStorage.getItem(key) || "null");
-      return value && value.installationId && value.managementSecret ? value : null;
+      return value && validCredentialStrings(value.installationId, value.managementSecret) ? value : null;
     } catch (_err) {
       return null;
     }
@@ -445,6 +468,64 @@
     return { endpoint: json.endpoint, expirationTime: json.expirationTime || null, keys: json.keys };
   }
 
+  function cancelApiBody(body) {
+    if (!body || typeof body.cancel !== "function") return;
+    try {
+      // Cancellation must not delay the request deadline or release of its lock.
+      Promise.resolve(body.cancel()).catch(function () {});
+    } catch (_error) {}
+  }
+
+  async function readApiJson(response, captureReader) {
+    var tooLarge = new Error("Notification service response is too large.");
+    tooLarge.code = "response_too_large";
+    var headers = response.headers;
+    if (headers && typeof headers.get === "function") {
+      var encoding = String(headers.get("content-encoding") || "").trim().toLowerCase();
+      if ((!encoding || encoding === "identity") && Number(headers.get("content-length")) > MAX_API_RESPONSE_BYTES) {
+        cancelApiBody(response.body);
+        throw tooLarge;
+      }
+    }
+    if (response.body && typeof response.body.getReader === "function" &&
+        (typeof TextDecoder === "function" || typeof Response === "function")) {
+      var reader = response.body.getReader();
+      captureReader(reader);
+      var chunks = [];
+      var length = 0;
+      try {
+        while (true) {
+          var chunk = await reader.read();
+          if (chunk.done) break;
+          length += chunk.value.byteLength;
+          if (length > MAX_API_RESPONSE_BYTES) {
+            cancelApiBody(reader);
+            throw tooLarge;
+          }
+          chunks.push(chunk.value);
+        }
+        var bytes = new Uint8Array(length);
+        var offset = 0;
+        chunks.forEach(function (chunk) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        });
+        var text = typeof TextDecoder === "function" ? new TextDecoder().decode(bytes) : await new Response(bytes).text();
+        return JSON.parse(text);
+      } finally {
+        captureReader(null);
+        try { reader.releaseLock(); } catch (_error) {}
+      }
+    }
+    if (typeof response.text === "function") {
+      var text = await response.text();
+      if (utf8ByteLength(text) > MAX_API_RESPONSE_BYTES) throw tooLarge;
+      return JSON.parse(text);
+    }
+    // Compatibility adapters may provide only their existing JSON method.
+    return await response.json();
+  }
+
   async function api(path, body) {
     if (!config.edgeFunctionUrl) throw new Error("Notification service is not configured.");
     var serializedBody = JSON.stringify(body);
@@ -455,44 +536,60 @@
       throw sizeError;
     }
     var controller = typeof AbortController === "function" ? new AbortController() : null;
-    var timedOut = false;
-    var timeout = controller ? setTimeout(function () {
-      timedOut = true;
-      controller.abort();
-    }, API_TIMEOUT_MS) : null;
+    var bodyReader = null;
     var response;
+    var timedOut = false;
+    var timeout;
+    var timeoutError = new Error("Notification service request timed out.");
+    var timeoutPromise = new Promise(function (_resolve, reject) {
+      timeout = setTimeout(function () {
+        timedOut = true;
+        cancelApiBody(bodyReader || response && response.body);
+        if (controller) controller.abort();
+        reject(timeoutError);
+      }, API_TIMEOUT_MS);
+    });
     var result;
     try {
-      response = await fetch(config.edgeFunctionUrl.replace(/\/$/, "") + path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: serializedBody,
-        signal: controller ? controller.signal : undefined,
-      });
-      result = await response.json().catch(function (error) {
-        if (timedOut) throw error;
-        return {};
-      });
+      await Promise.race([timeoutPromise, (async function () {
+        response = await fetch(config.edgeFunctionUrl.replace(/\/$/, "") + path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: serializedBody,
+          signal: controller ? controller.signal : undefined,
+        });
+        if (timedOut) {
+          cancelApiBody(response.body);
+          throw timeoutError;
+        }
+        result = await readApiJson(response, function (reader) { bodyReader = reader; }).catch(function (error) {
+          if (timedOut || response.ok && error.code === "response_too_large") throw error;
+          return {};
+        });
+      })()]);
     } catch (error) {
-      if (timedOut) throw new Error("Notification service request timed out.");
+      if (timedOut) throw timeoutError;
       throw error;
     } finally {
       if (timeout) clearTimeout(timeout);
     }
+    if (!isPlainObject(result)) result = {};
     if (!response.ok) {
-      var error = new Error(result.error || "Notification service request failed.");
+      var error = new Error(typeof result.error === "string" && result.error || "Notification service request failed.");
       error.status = response.status;
-      error.code = result.code || "";
+      error.code = typeof result.code === "string" ? result.code : "";
       throw error;
     }
     return result;
   }
 
   function setBusy(busy) {
-    enableButton.disabled = busy;
+    var unavailable = !isSupported();
+    enableButton.disabled = busy || unavailable;
     disableButton.disabled = busy;
-    thresholdInputs.forEach(function (input) { input.disabled = busy; });
+    thresholdInputs.forEach(function (input) { input.disabled = busy || unavailable; });
     publishPublicState();
+    containFallbackFocus();
   }
 
   function applyThresholds(values) {
@@ -531,7 +628,7 @@
         refreshIntent.enrollmentAuthorized === true && refreshIntent.state !== "complete" &&
         refreshIntent.retryable !== false && !intentIsPending(refreshIntent));
       if (!(options && options.skipReconciliation) && registration && (installation || resumableEnrollment) && subscription &&
-          Notification.permission === "granted") {
+          notificationPermission() === "granted") {
         var reconciled = await reconcileInstallation(
           registration,
           subscription,
@@ -557,7 +654,7 @@
     committedInstallation = readInstallation();
     var active = Boolean(
       installation && committedInstallation && sameCredentials(installation, committedInstallation) &&
-      subscription && Notification.permission === "granted" &&
+      subscription && notificationPermission() === "granted" &&
       installation.endpoint === subscription.endpoint && installationMatchesCurrentIntent(installation) &&
       !reconciliationError
     );
@@ -569,16 +666,19 @@
     if (!(options && options.preserveStatus)) {
       status.textContent = disablePending || publicState.syncStatus !== "synced"
         ? "Deal Bell change pending \u2014 your previous notification settings may still be active."
+        : !publicState.supported
+        ? "This browser does not support Web Push notifications."
         : reconciliationError
         ? "Deal Bell settings could not be synced. Open this panel while online to retry."
         : active
           ? "Deal Bell is on for this device."
-          : Notification.permission === "denied"
+          : publicState.permission === "denied"
           ? "Notifications are blocked in your browser settings."
           : installation
             ? "Deal Bell needs to be re-enabled on this device."
             : "Deal Bell is off.";
     }
+    containFallbackFocus();
   }
 
   async function createSubscription(registration) {
@@ -586,6 +686,28 @@
       userVisibleOnly: true,
       applicationServerKey: base64UrlToUint8Array(config.vapidPublicKey),
     });
+  }
+
+  function subscriptionHasCurrentVapidKey(subscription) {
+    var key = subscription && subscription.options && subscription.options.applicationServerKey;
+    // Older PushSubscription implementations do not expose the bound key.
+    if (!key || !config.vapidPublicKey) return true;
+    var actual = key.buffer
+      ? new Uint8Array(key.buffer, key.byteOffset || 0, key.byteLength)
+      : new Uint8Array(key);
+    var expected = base64UrlToUint8Array(config.vapidPublicKey);
+    return actual.length === expected.length && expected.every(function (byte, index) {
+      return actual[index] === byte;
+    });
+  }
+
+  async function refreshSubscriptionKey(registration, subscription) {
+    if (subscriptionHasCurrentVapidKey(subscription)) return subscription;
+    var replacement = await replaceSubscription(registration, subscription);
+    if (!subscriptionHasCurrentVapidKey(replacement)) {
+      throw stableError("Notification subscription could not be refreshed. Retry enabling Deal Bell.", "subscription_refresh_failed");
+    }
+    return replacement;
   }
 
   async function replaceSubscription(registration, subscription) {
@@ -693,6 +815,9 @@
 
       var candidates = Array.isArray(currentIntent.cleanupCredentials)
         ? currentIntent.cleanupCredentials.slice() : [];
+      candidates = candidates.filter(function (candidate) {
+        return candidate && validCredentialStrings(candidate.installationId, candidate.managementSecret);
+      });
       [readInstallation(), readProvisionalInstallation()].forEach(function (candidate) {
         if (candidate && !candidates.some(function (existing) { return sameCredentials(existing, candidate); })) {
           candidates.push(candidate);
@@ -752,7 +877,7 @@
     }
     var endpointChanged = !installation || installation.endpoint !== subscription.endpoint;
     var visibleIntentMatches = !visibleIntent || Boolean(installation && installation.intentToken === visibleIntent.token);
-    if (installation && !endpointChanged && visibleIntentMatches &&
+    if (installation && !endpointChanged && visibleIntentMatches && subscriptionHasCurrentVapidKey(subscription) &&
         Date.now() - Number(installation.validatedAt || 0) < RECONCILE_INTERVAL_MS) {
       return { installation: installation, subscription: subscription };
     }
@@ -780,6 +905,10 @@
         operationIntent.enrollmentAuthorized === true);
       if (!currentSubscription || !currentInstallation && !operationCanEnroll) {
         return { installation: currentInstallation, subscription: currentSubscription };
+      }
+      currentSubscription = await refreshSubscriptionKey(registration, currentSubscription);
+      if (userActionInProgress || !reconciliationIsCurrent(generation) || !intentTokenIsUnchanged(operationIntent)) {
+        return { installation: readInstallation(), subscription: currentSubscription };
       }
       endpointChanged = !currentInstallation || currentInstallation.endpoint !== currentSubscription.endpoint;
       var operationIntentMatches = !operationIntent || Boolean(
@@ -832,9 +961,11 @@
         });
       }
 
-      var managementSecret = result.managementSecret ||
-        (currentInstallation ? currentInstallation.managementSecret : null);
-      if (!result.installationId || !managementSecret) {
+      var managementSecret = result.managementSecret;
+      if (managementSecret === null || managementSecret === undefined) {
+        managementSecret = currentInstallation ? currentInstallation.managementSecret : null;
+      }
+      if (!validCredentialStrings(result.installationId, managementSecret)) {
         throw new Error("Notification service returned incomplete installation credentials.");
       }
       var savedInstallation = {
@@ -891,6 +1022,8 @@
       if (!intentIsCurrent(intent)) return false;
       var subscription = await registration.pushManager.getSubscription();
       var installation = candidateInstallation(subscription);
+      if (!intentIsCurrent(intent)) return false;
+      if (subscription) subscription = await refreshSubscriptionKey(registration, subscription);
       if (!subscription) {
         if (!allowPermissionPrompt) {
           throw stableError("Notification permission is required.", "permission_required");
@@ -932,8 +1065,11 @@
           radarRules: radarRules,
         });
       }
-      var managementSecret = result.managementSecret || (installation ? installation.managementSecret : null);
-      if (!result.installationId || !managementSecret) {
+      var managementSecret = result.managementSecret;
+      if (managementSecret === null || managementSecret === undefined) {
+        managementSecret = installation ? installation.managementSecret : null;
+      }
+      if (!validCredentialStrings(result.installationId, managementSecret)) {
         throw new Error("Notification service returned incomplete installation credentials.");
       }
       var savedInstallation = {
@@ -975,6 +1111,10 @@
   }
 
   async function enableNotifications() {
+    if (!isSupported()) {
+      status.textContent = "This browser does not support Web Push notifications.";
+      return;
+    }
     var thresholds = selectedThresholds();
     var radarRules = desiredRadarRules();
     if (!thresholds.length && !radarRules.rules.length) {
@@ -1008,6 +1148,7 @@
       await disableNotifications();
       return publishPublicState();
     }
+    if (!isSupported()) return publishPublicState();
     var priorIntent = readIntent();
     var enrollmentAuthorized = allowPermissionPrompt || Boolean(
       priorIntent && priorIntent.kind === "enable" && priorIntent.enrollmentAuthorized === true
@@ -1111,13 +1252,117 @@
     subscribeState: subscribePublicState,
     saveRadarRules: saveRadarRules,
   });
-  publishPublicState();
+  setBusy(false);
+
+  function restoreDialogFocus() {
+    if (dialogReturnFocus && typeof dialogReturnFocus.focus === "function") dialogReturnFocus.focus();
+  }
+
+  function fallbackControlIsUsable(element) {
+    if (!element || element.disabled || !dialog.contains(element)) return false;
+    var candidate = element;
+    while (candidate) {
+      if (candidate.hidden) return false;
+      if (candidate === dialog) return true;
+      candidate = candidate.parentNode;
+    }
+    return false;
+  }
+
+  function fallbackTabControls() {
+    return Array.prototype.slice.call(dialog.querySelectorAll("a[href],button,input,select,textarea,[tabindex]"))
+      .filter(function (control) {
+        return control.tabIndex >= 0 && fallbackControlIsUsable(control) &&
+          (typeof control.getClientRects !== "function" || control.getClientRects().length > 0);
+      });
+  }
+
+  function containFallbackFocus() {
+    if (fallbackBackground && !fallbackControlIsUsable(document.activeElement)) closeButton.focus();
+  }
+
+  function beginFallbackModal() {
+    fallbackBackground = Array.prototype.slice.call(document.body.children).filter(function (element) {
+      return element !== dialog && !element.contains(dialog);
+    }).map(function (element) {
+      var saved = { element: element, inert: element.getAttribute("inert"), ariaHidden: element.getAttribute("aria-hidden") };
+      element.setAttribute("inert", "");
+      element.setAttribute("aria-hidden", "true");
+      return saved;
+    });
+    dialog.setAttribute("aria-modal", "true");
+  }
+
+  function endFallbackModal() {
+    var background = fallbackBackground;
+    fallbackBackground = null;
+    if (!background) return;
+    background.forEach(function (saved) {
+      if (saved.inert === null) saved.element.removeAttribute("inert");
+      else saved.element.setAttribute("inert", saved.inert);
+      if (saved.ariaHidden === null) saved.element.removeAttribute("aria-hidden");
+      else saved.element.setAttribute("aria-hidden", saved.ariaHidden);
+    });
+    dialog.removeAttribute("aria-modal");
+  }
+
+  function blockFallbackBackground(event) {
+    if (!fallbackBackground || dialog.contains(event.target)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // Keep the guard through click so a closing pointerdown cannot activate the page.
+    if (event.type === "click") closeDialog();
+  }
+
+  if (!nativeDialog) {
+    document.addEventListener("focusin", containFallbackFocus, true);
+    document.addEventListener("pointerdown", blockFallbackBackground, true);
+    document.addEventListener("mousedown", blockFallbackBackground, true);
+    document.addEventListener("click", blockFallbackBackground, true);
+  }
+
+  function closeDialog() {
+    if (nativeDialog) dialog.close();
+    else {
+      dialog.removeAttribute("open");
+      dialog.hidden = true;
+      endFallbackModal();
+      restoreDialogFocus();
+    }
+  }
 
   openButton.addEventListener("click", function () {
-    if (typeof dialog.showModal === "function") dialog.showModal();
-    else dialog.setAttribute("open", "");
+    if (!nativeDialog && fallbackBackground) return;
+    dialogReturnFocus = document.activeElement || openButton;
+    if (nativeDialog) dialog.showModal();
+    else {
+      dialog.hidden = false;
+      dialog.setAttribute("open", "");
+    }
+    if (closeButton && typeof closeButton.focus === "function") closeButton.focus();
+    if (!nativeDialog) beginFallbackModal();
     selectionsDirty = false;
     refreshState().catch(function () {});
+  });
+  if (closeButton) {
+    closeButton.addEventListener("click", function (event) {
+      event.preventDefault();
+      closeDialog();
+    });
+  }
+  dialog.addEventListener("close", restoreDialogFocus);
+  dialog.addEventListener("keydown", function (event) {
+    if (!nativeDialog && dialog.hasAttribute("open") && (event.key === "Escape" || event.key === "Esc")) {
+      event.preventDefault();
+      closeDialog();
+    } else if (!nativeDialog && fallbackBackground && event.key === "Tab") {
+      var controls = fallbackTabControls();
+      var index = controls.indexOf(document.activeElement);
+      if (index === -1 || event.shiftKey && index === 0 || !event.shiftKey && index === controls.length - 1) {
+        event.preventDefault();
+        ((event.shiftKey ? controls[controls.length - 1] : controls[0]) || closeButton).focus();
+      }
+    }
   });
   thresholdInputs.forEach(function (input) {
     input.addEventListener("change", function () { selectionsDirty = true; });
@@ -1125,7 +1370,7 @@
   enableButton.addEventListener("click", enableNotifications);
   disableButton.addEventListener("click", disableNotifications);
   dialog.addEventListener("click", function (event) {
-    if (event.target === dialog) dialog.close();
+    if (event.target === dialog) closeDialog();
   });
   window.addEventListener("focus", function () {
     refreshState().catch(function () {});

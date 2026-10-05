@@ -91,7 +91,7 @@ function validateDeal(deal, index) {
     `snapshot.deals[${index}] has unexpected or missing fields.`,
   );
   assert(
-    typeof deal.thread_id === "string" && deal.thread_id.length > 0 && deal.thread_id.length <= 128,
+    typeof deal.thread_id === "string" && deal.thread_id.length > 0 && Array.from(deal.thread_id).length <= 128,
     `snapshot.deals[${index}].thread_id must be a non-empty string.`,
   );
   for (const field of ["title", "url", "store"]) {
@@ -146,6 +146,17 @@ export function isIsoUtc(value) {
     && new Date(timestamp).toISOString().slice(0, 19) === value.slice(0, 19);
 }
 
+function utcTimestampKey(value) {
+  if (typeof value !== "string" || !isIsoUtc(value.replace(/[+-]\d{2}:\d{2}$/, "Z"))) return null;
+  const milliseconds = Date.parse(value);
+  if (!Number.isFinite(milliseconds)) return null;
+  const normalized = new Date(milliseconds).toISOString();
+  if (!/^\d{4}-/.test(normalized) || normalized.startsWith("0000-")) return null;
+  const fraction = /\.(\d{1,9})(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
+  // Date supplies the UTC second; retain all written fractional digits for ordering and identity.
+  return normalized.slice(0, 19) + "." + (fraction ? fraction[1] : "").padEnd(9, "0") + "Z";
+}
+
 function isHttpUrl(value) {
   if (typeof value !== "string" || /[\u0000-\u0020\u007f]/.test(value)) return false;
   try {
@@ -167,7 +178,7 @@ export function validateCompactState(state, expectedSnapshot) {
     `state.snapshots cannot exceed ${MAX_STATE_SNAPSHOTS} observations.`,
   );
 
-  let previousTime = Number.NEGATIVE_INFINITY;
+  let previousTime = null;
   for (let index = 0; index < state.snapshots.length; index += 1) {
     const observation = state.snapshots[index];
     assert(isRecord(observation), `state.snapshots[${index}] must be an object.`);
@@ -176,15 +187,15 @@ export function validateCompactState(state, expectedSnapshot) {
       `state.snapshots[${index}] has unexpected or missing fields.`,
     );
     assert(isIsoUtc(observation.scraped_at), `state.snapshots[${index}].scraped_at must be a UTC ISO timestamp.`);
-    const timestamp = Date.parse(observation.scraped_at);
-    assert(timestamp > previousTime, "state snapshots must be strictly chronological.");
+    const timestamp = utcTimestampKey(observation.scraped_at);
+    assert(previousTime === null || timestamp > previousTime, "state snapshots must be strictly chronological.");
     previousTime = timestamp;
 
     assert(isRecord(observation.votes), `state.snapshots[${index}].votes must be an object.`);
     const entries = Object.entries(observation.votes);
     assert(entries.length <= MAX_DEALS, `state.snapshots[${index}].votes has too many deals.`);
     for (const [threadId, votes] of entries) {
-      assert(threadId.length > 0 && threadId.length <= 128, "state vote thread IDs must be non-empty strings.");
+      assert(threadId.length > 0 && Array.from(threadId).length <= 128, "state vote thread IDs must be non-empty strings.");
       assert(Number.isSafeInteger(votes), `state vote count for ${threadId} must be an integer.`);
     }
   }
@@ -222,7 +233,7 @@ export function validatePublicationBody(body) {
     "request body has unexpected or missing fields.",
   );
   assert(
-    body.parent_version === null || SHA256_PATTERN.test(body.parent_version),
+    body.parent_version === null || (typeof body.parent_version === "string" && SHA256_PATTERN.test(body.parent_version)),
     "parent_version must be null or a lowercase SHA-256 hash.",
   );
   const snapshot = body.snapshot;
@@ -287,10 +298,12 @@ export function buildObjectPaths(scrapedAt, snapshotSha256, stateSha256) {
 }
 
 export function publicationMatches(row, metadata) {
+  const rowTime = row ? utcTimestampKey(row.scraped_at) : null;
+  const metadataTime = utcTimestampKey(metadata.scrapedAt);
   return Boolean(row)
     && row.version === metadata.version
     && row.parent_version === metadata.parentVersion
-    && Date.parse(row.scraped_at) === Date.parse(metadata.scrapedAt)
+    && rowTime !== null && rowTime === metadataTime
     && row.snapshot_path === metadata.snapshotPath
     && row.state_path === metadata.statePath
     && row.snapshot_sha256 === metadata.snapshotSha256
@@ -301,7 +314,12 @@ export function publicationMatches(row, metadata) {
 export function expiredPublications(rows, keep = RETAIN_PUBLICATIONS) {
   if (!Array.isArray(rows)) return [];
   return [...rows]
-    .sort((left, right) => Date.parse(right.scraped_at) - Date.parse(left.scraped_at))
+    .sort((left, right) => {
+      const leftTime = utcTimestampKey(left.scraped_at);
+      const rightTime = utcTimestampKey(right.scraped_at);
+      if (leftTime === null || rightTime === null || leftTime === rightTime) return 0;
+      return rightTime > leftTime ? 1 : -1;
+    })
     .slice(keep);
 }
 
@@ -310,15 +328,14 @@ export function compactStateMatchesScrapedAt(state, scrapedAt) {
     !isRecord(state)
     || !Array.isArray(state.snapshots)
     || !state.snapshots.length
-    || typeof scrapedAt !== "string"
-    || !Number.isFinite(Date.parse(scrapedAt))
+    || utcTimestampKey(scrapedAt) === null
   ) {
     return false;
   }
   const latest = state.snapshots[state.snapshots.length - 1];
   return isRecord(latest)
     && isIsoUtc(latest.scraped_at)
-    && Date.parse(latest.scraped_at) === Date.parse(scrapedAt);
+    && utcTimestampKey(latest.scraped_at) === utcTimestampKey(scrapedAt);
 }
 
 export function resolveAdminKey(getValue) {

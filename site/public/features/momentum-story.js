@@ -69,11 +69,18 @@
     }
     if (!intervals.length) return null;
 
+    var latestInterval = intervals[intervals.length - 1];
+    var latestChangeExact = null;
+    if (!isSafeInteger(latestInterval.change) && typeof BigInt === "function") {
+      latestChangeExact = String(BigInt(values[latestInterval.index]) - BigInt(values[latestInterval.index - 1]));
+    }
+
     return {
       firstValue: observed[0].value,
       latestValue: observed[observed.length - 1].value,
       observedCount: observed.length,
       intervals: intervals,
+      latestChangeExact: latestChangeExact,
     };
   }
 
@@ -175,6 +182,7 @@
       intervalCount: intervals.length,
       intervals: intervals,
       latestChange: intervals[intervals.length - 1].change,
+      latestChangeExact: derived.latestChangeExact,
       latestValue: derived.latestValue,
       maximumChange: maximumChange,
       minimumChange: minimumChange,
@@ -194,12 +202,16 @@
 
   function accessibleTitle(model) {
     var tallyWord = Math.abs(model.latestChange) === 1 ? "tally" : "tallies";
+    var hasExactChange = typeof model.latestChangeExact === "string";
+    var change = hasExactChange ? model.latestChangeExact : model.latestChange;
+    var approximation = hasExactChange || isSafeInteger(model.latestChange) ? "" : "about ";
     return "Vote gain cadence over up to 8 hours: total votes moved from "
       + model.firstValue
       + " to "
       + model.latestValue
       + "; most recent observed interval changed by "
-      + signedNumber(model.latestChange)
+      + approximation
+      + signedNumber(change)
       + " "
       + tallyWord
       + "; "

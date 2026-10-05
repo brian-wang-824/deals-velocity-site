@@ -76,7 +76,8 @@ The notification function also answers CORS preflight requests.
 | `SUPABASE_NOTIFICATION_FUNCTION_URL` | `NOTIFICATION_CONFIG.edgeFunctionUrl` | Optional unless Web Push is offered. |
 | `VAPID_PUBLIC_KEY` | `NOTIFICATION_CONFIG.vapidPublicKey` | Optional unless Web Push is offered. |
 
-When `RENDER=true`, the build validates all three data variables before mutating `site/dist/`.
+When `RENDER=true`, the asset-copy step validates all three data variables before replacing copied output in `site/dist/`.
+The npm build runs Tailwind first, so CSS may already have been regenerated when that validation fails.
 The current Render blueprint runs `cd site && npm install && npm run build`, publishes `site/dist`, and rewrites all routes to `/index.html`.
 
 ## Local verification
@@ -206,7 +207,7 @@ Resume the scheduler only after a controlled publish, frontend read, and any aff
 ### The production build fails before copying assets
 
 Check that the three required Render data variables are present and nonblank.
-The fail-fast behavior intentionally preserves prior `site/dist` contents when production data configuration is incomplete.
+The asset-copy step preserves its prior output when production data configuration is incomplete, though Tailwind may already have regenerated `site/dist/style.css`.
 
 ### The browser shows no current data
 
@@ -230,6 +231,8 @@ Allow the next authorized successful publish to repair lineage, then verify the 
 
 Missing process configuration intentionally skips notification dispatch.
 Notification transport or provider failure does not roll back published deal data, so inspect the durable delivery state and retry classification separately.
+Keep the configured browser VAPID public key aligned with the notification function's signing key during key rotation.
+Browsers exposing their subscription key automatically replace a mismatched subscription while preserving stored installation preferences.
 Enrollment accepts HTTPS on port 443 for `fcm.googleapis.com`, `android.googleapis.com`, `updates.push.services.mozilla.com`, Apple `*.push.apple.com` hosts, and Windows `*.notify.windows.com` hosts.
 Unsupported providers require an explicit source-level trust review before extending the allowed hosts; do not bypass validation to enroll an arbitrary URL.
 Previously persisted invalid endpoints fail their delivery permanently without an outbound request.
@@ -239,6 +242,9 @@ If enrollment reports unavailable browser storage, free storage and retry; the b
 Subscribe and disable reject bodies larger than 32 KiB while streaming; authenticated processing allows 6 MiB to accommodate the dispatcher's Unicode escaping.
 Recipient pagination and 500-row enqueue batches prevent REST row limits from omitting later installations.
 If a recipient page or enqueue batch fails, heat does not advance, and retrying the snapshot reuses already queued deliveries without duplicating them.
+Heat-state reads also paginate; any failed page stops processing before transitions are enqueued or heat advances.
+An observation already older than or equal to a deal's recorded observation is skipped, while existing outbox deliveries still drain.
+The freshness check does not serialize concurrent processors, so preserve the workflow's single-scrape concurrency boundary.
 
 ### A publication request fails after uploading objects
 
