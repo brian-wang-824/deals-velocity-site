@@ -35,6 +35,7 @@ Operational configuration and deployment procedures live in [Operations](operati
 
 An empty scrape never replaces the current publication.
 The frontpage parser emits one observation per thread ID, preserving source order and the first card's complete record when the source repeats a deal.
+It accepts both legacy `dealCard` and current `dealCardGridV2` markup through the same normalization and validation rules.
 Visible card text preserves existing word boundaries across inline markup and explicit line breaks, while date parsing falls back from an invalid tooltip to a valid visible age, including day-relative labels.
 Malformed or out-of-range dates use the existing fallback.
 Leading Free qualification text and percentage offers without a preceding currency amount do not supply a price for calculated discounts.

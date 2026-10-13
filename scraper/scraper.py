@@ -330,7 +330,7 @@ def parse_deals(html: str, scraped_at: Optional[datetime] = None) -> list[Deal]:
     deals: list[Deal] = []
     seen_thread_ids: set[str] = set()
 
-    for card in soup.select("div.dealCard[data-threadid]"):
+    for card in soup.select("div.dealCard[data-threadid], div.dealCardGridV2[data-threadid]"):
         thread_id = card.get("data-threadid")
         if not thread_id:
             continue
@@ -338,28 +338,28 @@ def parse_deals(html: str, scraped_at: Optional[datetime] = None) -> list[Deal]:
         if len(thread_id) > 128 or thread_id in seen_thread_ids:
             continue
 
-        title_el = card.select_one("a.dealCard__title")
+        title_el = card.select_one("a.dealCard__title, a.dealCardGridV2__title")
         title = _card_text(title_el) if title_el else "Untitled deal"
         href = title_el.get("href") if title_el else None
         url = _deal_url(href)
 
-        store_el = card.select_one(".dealCard__storeLink")
+        store_el = card.select_one(".dealCard__storeLink, .dealCardGridV2__store")
         store = _card_text(store_el) if store_el else ""
 
-        price_el = card.select_one(".dealCard__price")
-        original_el = card.select_one(".dealCard__originalPrice")
+        price_el = card.select_one(".dealCard__price, .dealCardGridV2__finalPrice")
+        original_el = card.select_one(".dealCard__originalPrice, .dealCardGridV2__listPrice")
         price = _card_text(price_el) if price_el else None
         original_price = _card_text(original_el) if original_el else None
 
-        vote_el = card.select_one(".dealCardSocialControls__voteCount")
-        comment_el = card.select_one(".dealCardSocialControls__commentsCount")
+        vote_el = card.select_one(".dealCardSocialControls__voteCount, .dealCardVoting__dealScoreText")
+        comment_el = card.select_one(".dealCardSocialControls__commentsCount, .dealCardComments__count")
         votes = _parse_int(vote_el.get_text(strip=True) if vote_el else None)
         if votes is None:
             continue
         comments = _parse_nonnegative_count(comment_el.get_text(strip=True) if comment_el else None)
         views = _parse_nonnegative_count(card.get("viewscount"))
 
-        timestamp_el = card.select_one(".dealCard__timestamp")
+        timestamp_el = card.select_one(".dealCard__timestamp, .dealCardUserInfo__timestamp")
         posted_label = None
         posted_time = _scraped_at_fallback(scraped_at)
         posted_time_source = "card"
@@ -371,12 +371,15 @@ def parse_deals(html: str, scraped_at: Optional[datetime] = None) -> list[Deal]:
 
         user_info = card.select_one(".dealCard__userInfo")
         found_by = user_info.get("title") if user_info else None
+        if not found_by:
+            user_text = card.select_one(".dealCardUserInfo__text")
+            found_by = _card_text(user_text) if user_text else None
         if found_by and found_by.lower().startswith("found by "):
             found_by = found_by[9:]
 
-        is_new = card.select_one(".dealCard__badge--new") is not None
+        is_new = card.select_one(".dealCard__badge--new, .dealCardBadge--new") is not None
 
-        image_el = card.select_one(".dealCard__image")
+        image_el = card.select_one(".dealCard__image, img.dealCardImage__image")
         image_url = image_el.get("src") if image_el else None
 
         deals.append(

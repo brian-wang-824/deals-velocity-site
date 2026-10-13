@@ -217,6 +217,9 @@ The browser rejects malformed, stale, mismatched, oversized, or superseded data 
 ### The scrape publishes no update
 
 An empty frontpage result intentionally leaves the current publication unchanged.
+An empty scrape currently logs a warning and exits successfully, so a green workflow run does not prove that fresh data was published.
+Check for `Published immutable snapshot` and `Scraped N deals` in the run log.
+For an HTTP 200 response with zero deals, compare the returned card markup with the parser's legacy `dealCard` and current `dealCardGridV2` selectors before changing publication validation.
 For other failures, distinguish source fetching, private state retrieval, payload validation, compare-and-swap conflict, storage, and publication registration before retrying.
 The frontpage can repeat a deal card; the parser keeps the first card for each thread ID before building state or enriching the public snapshot.
 If a run reports `Scrape returned duplicate thread_id`, verify it is running the parser with this normalization rather than relaxing the publication validator.

@@ -17,6 +17,7 @@ from scraper.scraper import _card_text, _parse_price_to_float, parse_deals
 from scraper.velocity import enrich_deals_with_velocity
 
 FIXTURE = (Path(__file__).parent / "fixtures" / "frontpage_sample.html").read_text()
+GRID_V2_FIXTURE = (Path(__file__).parent / "fixtures" / "frontpage_grid_v2_sample.html").read_text()
 SCRAPED_AT = datetime(2026, 6, 22, 16, 0, 0, tzinfo=timezone.utc)
 # Native Edge rejects these Unicode labels even though Node's URL/Edge validator
 # accepts them. Source links must pass both runtimes; valid ACE forms stay intact.
@@ -125,6 +126,68 @@ INTERNATIONAL_HOST_ADMISSION = (
     ("exa\uff0emple", True),
     ("exa\uff61mple", True),
 ) + tuple((hostname, False) for hostname in NODE_ONLY_UNICODE_HOSTS)
+
+
+class TestParseGridV2Deals(unittest.TestCase):
+    def test_current_frontpage_cards_preserve_normalized_observation(self):
+        deals = parse_deals(GRID_V2_FIXTURE, scraped_at=SCRAPED_AT)
+        self.assertEqual([deal.thread_id for deal in deals], ["20147955", "20147433"])
+        first, second = deals
+        self.assertEqual(first.title, 'Costco Members: 70" Samsung U8000H Crystal UHD 4K Tizen Smart TV + 3-Yr Warranty')
+        self.assertEqual(first.url, "https://slickdeals.net/f/20147955-70-samsung-u8000h-crystal-uhd-4k-tizen-smart-tv-2026-un70u8000hdxza-369-99-costco?src=frontpage")
+        self.assertEqual((first.store, first.price, first.original_price), ("Costco Wholesale", "$370", "$500"))
+        self.assertEqual((first.votes, first.comments, first.views), (15, 4, 0))
+        self.assertEqual(first.posted_label, "Today 2:28 AM")
+        self.assertEqual(first.posted_time, datetime(2026, 6, 22, 2, 28))
+        self.assertEqual(first.posted_time_source, "card")
+        self.assertEqual(first.found_by, "suicideskull")
+        self.assertTrue(first.is_new)
+        self.assertEqual(first.image_url, "https://static.slickdealscdn.com/attachment/9/4/6/5/6/8/450x450/21933897.thumb")
+        self.assertEqual(first.scraped_at, SCRAPED_AT)
+        self.assertEqual(second.title, "24-Ct Pure Organic Layered Fruit Bars (Strawberry Banana & Pineapple)")
+        self.assertEqual((second.store, second.votes, second.comments, second.found_by), ("Amazon", 12, 2, "phoinix"))
+
+    def test_mixed_card_versions_keep_first_complete_record_in_source_order(self):
+        legacy_duplicate = '<div class="dealCard" data-threadid="20147955"><a class="dealCard__title" href="/f/20147955">Duplicate</a></div>'
+        grid_cards = BeautifulSoup(GRID_V2_FIXTURE, "lxml").body.decode_contents()
+        legacy_cards = BeautifulSoup(FIXTURE, "lxml").body.decode_contents()
+        for first_html, later_html in ((grid_cards, legacy_duplicate), (legacy_duplicate, grid_cards)):
+            with self.subTest(legacy_first=first_html == legacy_duplicate):
+                first = parse_deals(first_html, scraped_at=SCRAPED_AT)[0]
+                deals = parse_deals(first_html + later_html + legacy_cards, scraped_at=SCRAPED_AT)
+                self.assertEqual([deal.thread_id for deal in deals], ["20147955", "20147433", "1001", "1002", "1003"])
+                self.assertEqual(deals[0], first)
+
+    def test_grid_cards_reuse_source_count_and_id_guards(self):
+        html = (
+            '<div class="dealCardGridV2" data-threadid="negative"><span class="dealCardVoting__dealScoreText">-4</span>'
+            '<span class="dealCardComments__count">-2</span></div>'
+            '<div class="dealCardGridV2" data-threadid="unsafe"><span class="dealCardVoting__dealScoreText">9007199254740992</span></div>'
+            f'<div class="dealCardGridV2" data-threadid="{"x" * 129}"></div>'
+            '<div class="dealCardGridV2"><a class="dealCardGridV2__title">Missing ID</a></div>'
+        )
+        deals = parse_deals(html + GRID_V2_FIXTURE, scraped_at=SCRAPED_AT)
+        self.assertEqual([(deal.thread_id, deal.votes, deal.comments) for deal in deals], [
+            ("negative", -4, 0), ("20147955", 15, 4), ("20147433", 12, 2),
+        ])
+
+    def test_grid_cards_reuse_inline_text_and_invalid_tooltip_fallback(self):
+        html = '''<div class="dealCardGridV2" data-threadid="1">
+          <a class="dealCardGridV2__title" href="javascript:alert(1)">Premium <span>USB</span> Cable with Wi<span>Fi</span></a>
+          <span class="dealCardGridV2__store">Best <b>Buy</b></span>
+          <span class="dealCardGridV2__finalPrice">Free <span>w/</span> $35+ purchase</span>
+          <span class="dealCardUserInfo__timestamp" title="unknown date">30m ago</span>
+          <div class="dealCardUserInfo__text"> Found by <span>dealhunter</span></div>
+        </div>'''
+        deals = parse_deals(html, scraped_at=SCRAPED_AT)
+        self.assertEqual(len(deals), 1)
+        deal = deals[0]
+        self.assertEqual(deal.title, "Premium USB Cable with WiFi")
+        self.assertEqual((deal.url, deal.store, deal.price), ("https://slickdeals.net/", "Best Buy", "Free w/ $35+ purchase"))
+        self.assertEqual(deal.posted_time, datetime(2026, 6, 22, 15, 30))
+        self.assertEqual(deal.found_by, "dealhunter")
+        self.assertEqual((deal.original_price, deal.image_url), (None, None))
+        self.assertFalse(deal.is_new)
 
 
 class TestParseDeals(unittest.TestCase):
