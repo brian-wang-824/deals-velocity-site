@@ -25,6 +25,13 @@ function deferred() {
   return { promise, resolve };
 }
 
+function hiddenBySelfOrAncestor(control) {
+  for (let candidate = control; candidate; candidate = candidate.parentNode) {
+    if (candidate.hidden) return true;
+  }
+  return false;
+}
+
 function element(properties = {}) {
   const listeners = {};
   const attributes = {};
@@ -56,7 +63,12 @@ function element(properties = {}) {
       return false;
     },
     querySelectorAll() {
-      return this.children.filter((child) => child.tagName === "BUTTON" || child.tagName === "INPUT");
+      const matches = [];
+      for (const child of this.children) {
+        if (child.tagName === "BUTTON" || child.tagName === "INPUT") matches.push(child);
+        matches.push(...child.querySelectorAll());
+      }
+      return matches;
     },
     showModal() {},
   }, properties);
@@ -170,12 +182,22 @@ function createHarness(options = {}) {
   const elements = {
     "notification-settings": element(),
     "notification-settings-button": element(),
+    "velocity-settings-button": element(),
+    "notification-title": element(),
+    "settings-kicker": element(),
     "notification-close": element(),
+    "notification-panel": element(),
+    "velocity-settings": element({ hidden: true }),
+    "velocity-save": element(),
+    "velocity-reset": element(),
     "notification-enable": element(),
     "notification-disable": element({ hidden: true }),
     "notification-status": element(),
     "notification-platform-note": element({ hidden: true }),
   };
+  thresholdValues.forEach((tier, index) => {
+    elements["velocity-" + tier.replace(/ /g, "-")] = element({ tagName: "INPUT", tabIndex: 0, value: String(index + 2) });
+  });
   const body = element();
   const background = element();
   const search = element({ tagName: "INPUT", tabIndex: 0 });
@@ -197,19 +219,26 @@ function createHarness(options = {}) {
   body.children = [background, dialog];
   background.parentNode = body;
   dialog.parentNode = body;
-  background.children = [elements["notification-settings-button"], search];
+  background.children = [elements["notification-settings-button"], elements["velocity-settings-button"], search];
   background.children.forEach((control) => { control.parentNode = background; });
-  dialog.children = [elements["notification-close"], ...inputs,
+  elements["notification-panel"].children = [...inputs,
     elements["notification-enable"], elements["notification-disable"], elements["notification-status"],
     elements["notification-platform-note"]];
+  elements["notification-panel"].children.forEach((control) => { control.parentNode = elements["notification-panel"]; });
+  elements["velocity-settings"].children = thresholdValues.map((tier) => elements["velocity-" + tier.replace(/ /g, "-")])
+    .concat([elements["velocity-save"], elements["velocity-reset"]]);
+  elements["velocity-settings"].children.forEach((control) => { control.parentNode = elements["velocity-settings"]; });
+  dialog.children = [elements["notification-close"], elements["notification-title"], elements["settings-kicker"],
+    elements["velocity-settings"], elements["notification-panel"]];
   dialog.children.forEach((control) => { control.parentNode = dialog; });
-  for (const id of ["notification-settings-button", "notification-close", "notification-enable", "notification-disable"]) {
+  for (const id of ["notification-settings-button", "velocity-settings-button", "notification-close", "notification-enable",
+    "notification-disable", "velocity-save", "velocity-reset"]) {
     elements[id].tagName = "BUTTON";
     elements[id].tabIndex = 0;
   }
   [...Object.values(elements), ...inputs, search].forEach((control) => {
     control.focus = function () {
-      if (control.disabled || control.hidden) return;
+      if (control.disabled || hiddenBySelfOrAncestor(control)) return;
       documentObject.activeElement = control;
       (documentListeners.focusin || []).forEach((listener) => listener({ target: control }));
     };
@@ -2402,6 +2431,75 @@ async function testNotificationDialogClosePaths() {
   }
 }
 
+async function testBellAndVelocitySettingsRouteToIndependentPanels() {
+  for (const nativeDialog of [false, true]) {
+    for (const missingApi of [undefined, "PushManager"]) {
+      const harness = createHarness({ hasSubscription: false, dialogApis: nativeDialog, missingApi });
+      const dialog = harness.elements["notification-settings"];
+      const close = harness.elements["notification-close"];
+      await flush();
+      for (const panel of ["velocity", "bell", "velocity"]) {
+        const isVelocity = panel === "velocity";
+        const opener = harness.elements[isVelocity ? "velocity-settings-button" : "notification-settings-button"];
+        for (const action of ["header", "escape", "backdrop"]) {
+          harness.search.focus();
+          await opener.emit("click");
+          await flush();
+          assert.equal(dialog.open, true, `${panel} opens the shared dialog`);
+          assert.equal(dialog.hidden, false);
+          assert.equal(harness.elements["velocity-settings"].hidden, !isVelocity);
+          assert.equal(harness.elements["notification-panel"].hidden, isVelocity);
+          assert.equal(harness.elements["notification-title"].textContent,
+            isVelocity ? "Velocity settings" : "Choose when the bell rings");
+          assert.equal(harness.elements["settings-kicker"].textContent,
+            isVelocity ? "Counter settings" : "Ticket notifications");
+          assert.equal(close.getAttribute("aria-label"),
+            isVelocity ? "Close velocity settings" : "Close notification settings");
+          assert.strictEqual(harness.document.activeElement, close);
+          const visibleControls = dialog.querySelectorAll().filter((control) => !hiddenBySelfOrAncestor(control));
+          assert.equal(visibleControls.includes(harness.elements["velocity-save"]), isVelocity);
+          assert.equal(visibleControls.includes(harness.elements["velocity-reset"]), isVelocity);
+          assert.equal(visibleControls.includes(harness.elements["notification-enable"]), !isVelocity);
+          assert.equal(visibleControls.includes(harness.input("hot")), !isVelocity);
+          if (isVelocity) {
+            assert.equal(harness.elements["velocity-hot"].disabled, false,
+              "velocity settings stay editable when Web Push is unsupported");
+            assert.equal(harness.elements["velocity-save"].disabled, false);
+            assert.equal(harness.elements["velocity-reset"].disabled, false);
+          }
+          if (!nativeDialog) {
+            await dialog.emit("keydown", { key: "Tab", shiftKey: true, preventDefault() {} });
+            const lastUsable = visibleControls.filter((control) => !control.disabled).at(-1);
+            assert.strictEqual(harness.document.activeElement, lastUsable,
+              "reverse Tab excludes every control in the other hidden panel");
+            await dialog.emit("keydown", { key: "Tab", preventDefault() {} });
+            assert.strictEqual(harness.document.activeElement, close);
+          }
+          let prevented = false;
+          const event = { preventDefault() { prevented = true; } };
+          if (action === "header") {
+            await close.emit("click", event);
+            assert.equal(prevented, true);
+          } else if (action === "backdrop") {
+            await dialog.emit("click");
+          } else {
+            await dialog.emit("keydown", { key: "Escape", ...event });
+            assert.equal(prevented, !nativeDialog);
+            if (nativeDialog) dialog.close();
+          }
+          assert.equal(dialog.open, false);
+          assert.strictEqual(harness.document.activeElement, opener,
+            `${panel} ${action} restores focus to its explicit opener`);
+          if (!nativeDialog) assert.equal(dialog.hidden, true);
+        }
+      }
+      assert.equal(harness.calls.length, 0, "opening either panel never enrolls or sends preferences");
+      assert.equal(harness.counters.permission, 0);
+      assert.equal(harness.counters.subscribe, 0);
+    }
+  }
+}
+
 async function testFallbackModalContainsFocusAndBackgroundActions() {
   for (const options of [
     { hasSubscription: false },
@@ -2416,7 +2514,7 @@ async function testFallbackModalContainsFocusAndBackgroundActions() {
     harness.background.setAttribute("inert", "existing-value");
     await opener.emit("click");
     await flush();
-    const usable = () => dialog.querySelectorAll().filter((control) => !control.disabled && !control.hidden);
+    const usable = () => dialog.querySelectorAll().filter((control) => !control.disabled && !hiddenBySelfOrAncestor(control));
     const last = usable().at(-1);
     let prevented = false;
     await dialog.emit("keydown", { key: "Tab", shiftKey: true, preventDefault() { prevented = true; } });
@@ -2637,6 +2735,7 @@ async function testUnsupportedCapabilitiesDisableEnrollmentButPreserveCleanup() 
 }
 
 (async function run() {
+  await runTest("Bell and velocity controls open independent panels", testBellAndVelocitySettingsRouteToIndependentPanels);
   await runTest("custom velocity thresholds enroll and persist", testCustomVelocityThresholdsEnrollAndPersist);
   await runTest("legacy velocity thresholds reconcile without prompting", testLegacyVelocityThresholdsReconcileWithoutAnotherPrompt);
   await runTest("velocity settings sync and retry retain acknowledged state", testVelocitySettingsSyncAndRetryKeepPreviousAcknowledgement);

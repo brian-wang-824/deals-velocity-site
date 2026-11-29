@@ -1102,7 +1102,7 @@ function createBrowserApp(browserResponses, options = {}) {
     "last-updated": browserElement("last-updated", "", focusState),
     "next-refresh": browserElement("next-refresh", "", focusState),
     "refresh-status": browserElement("refresh-status", "", focusState),
-    ...Object.fromEntries(["velocity-warming", "velocity-hot", "velocity-surging", "velocity-blazing", "velocity-on-fire", "velocity-inferno", "velocity-save", "velocity-reset", "velocity-status", "notification-settings-button"].map((id) => [id, browserElement(id, "", focusState)])),
+    ...Object.fromEntries(["velocity-warming", "velocity-hot", "velocity-surging", "velocity-blazing", "velocity-on-fire", "velocity-inferno", "velocity-save", "velocity-reset", "velocity-status", "velocity-settings-button", "notification-settings-button"].map((id) => [id, browserElement(id, "", focusState)])),
   };
   const intervalTimers = [];
   const document = {

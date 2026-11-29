@@ -14,6 +14,12 @@
   var API_TIMEOUT_MS = Number(config.apiTimeoutMs) > 0 ? Number(config.apiTimeoutMs) : 15000;
   var dialog = document.getElementById("notification-settings");
   var openButton = document.getElementById("notification-settings-button");
+  var velocityOpenButton = document.getElementById("velocity-settings-button");
+  var velocityPanel = document.getElementById("velocity-settings");
+  var notificationPanel = document.getElementById("notification-panel");
+  var settingsTitle = document.getElementById("notification-title");
+  var settingsKicker = document.getElementById("settings-kicker");
+  var velocityNotificationNote = document.getElementById("velocity-notification-note");
   var closeButton = document.querySelector(".notification-close");
   var nativeDialog = typeof dialog.showModal === "function" && typeof dialog.close === "function";
   var dialogReturnFocus = openButton;
@@ -303,6 +309,12 @@
 
   function publishPublicState() {
     var next = createPublicState();
+    if (velocityNotificationNote) {
+      velocityNotificationNote.hidden = !next.enrolled && next.syncStatus === "synced";
+      velocityNotificationNote.textContent = next.syncStatus === "synced"
+        ? "Deal Bell uses your saved velocity thresholds."
+        : "Deal Bell settings are still syncing. Previous notification settings may remain active.";
+    }
     if (lastPublicState && JSON.stringify(lastPublicState) === JSON.stringify(next)) return next;
     lastPublicState = next;
     publicStateListeners.slice().forEach(function (listener) {
@@ -1411,9 +1423,14 @@
     }
   }
 
-  openButton.addEventListener("click", function () {
+  function openSettings(opener, showVelocity) {
     if (!nativeDialog && fallbackBackground) return;
-    dialogReturnFocus = document.activeElement || openButton;
+    dialogReturnFocus = opener;
+    if (velocityPanel) velocityPanel.hidden = !showVelocity;
+    if (notificationPanel) notificationPanel.hidden = showVelocity;
+    if (settingsTitle) settingsTitle.textContent = showVelocity ? "Velocity settings" : "Choose when the bell rings";
+    if (settingsKicker) settingsKicker.textContent = showVelocity ? "Counter settings" : "Ticket notifications";
+    if (closeButton) closeButton.setAttribute("aria-label", showVelocity ? "Close velocity settings" : "Close notification settings");
     if (nativeDialog) dialog.showModal();
     else {
       dialog.hidden = false;
@@ -1423,6 +1440,12 @@
     if (!nativeDialog) beginFallbackModal();
     selectionsDirty = false;
     refreshState().catch(function () {});
+  }
+  openButton.addEventListener("click", function () {
+    openSettings(openButton, false);
+  });
+  if (velocityOpenButton) velocityOpenButton.addEventListener("click", function () {
+    openSettings(velocityOpenButton, true);
   });
   if (closeButton) {
     closeButton.addEventListener("click", function (event) {

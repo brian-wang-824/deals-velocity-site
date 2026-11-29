@@ -218,7 +218,7 @@ function installVelocitySettings() {
     }
   });
   reset.addEventListener("click", () => persist(Object.assign({}, DEFAULT_VELOCITY_THRESHOLDS)));
-  const opener = document.getElementById("notification-settings-button");
+  const opener = document.getElementById("velocity-settings-button");
   if (opener) opener.addEventListener("click", () => { fill(); status.textContent = ""; });
   if (typeof window.addEventListener === "function") window.addEventListener("storage", (event) => {
     if (event.key === VELOCITY_THRESHOLD_KEY || event.key === null) {

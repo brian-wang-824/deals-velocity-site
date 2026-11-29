@@ -35,6 +35,12 @@
 <body>
   <header class="rail-shell">
     <div class="rail-bar">
+      <button id="velocity-settings-button" type="button" class="rail-settings-button" aria-label="Velocity settings" title="Velocity settings" aria-haspopup="dialog" aria-controls="notification-settings">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="m9.5 3-.6 2.4-1.4.8-2.4-.7-2.5 4.3 1.8 1.7v1.6l-1.8 1.7 2.5 4.3 2.4-.7 1.4.8.6 2.4h5l.6-2.4 1.4-.8 2.4.7 2.5-4.3-1.8-1.7v-1.6l1.8-1.7-2.5-4.3-2.4.7-1.4-.8-.6-2.4z" />
+          <circle cx="12" cy="12" r="3" />
+        </svg>
+      </button>
       <div class="rail-brand">
         <div class="site-logo" aria-hidden="true">
           <img src="/assets/logo-mark.svg" alt="" width="28" height="43" />
@@ -71,8 +77,8 @@
           <option value="posted">Sort: Newest</option>
         </select>
 
-        <button id="notification-settings-button" type="button" class="rail-notification-button" aria-haspopup="dialog">
-          Settings
+        <button id="notification-settings-button" type="button" class="rail-notification-button" aria-haspopup="dialog" aria-controls="notification-settings">
+          Deal Bell
         </button>
       </div>
     </div>
@@ -91,12 +97,12 @@
     <form method="dialog" class="notification-dialog-shell">
       <div class="notification-dialog-header">
         <div>
-          <p class="notification-kicker">Your ticket counter</p>
-          <h2 id="notification-title">Settings</h2>
+          <p id="settings-kicker" class="notification-kicker">Ticket notifications</p>
+          <h2 id="notification-title">Choose when the bell rings</h2>
         </div>
-        <button type="submit" class="notification-close" formnovalidate aria-label="Close settings">&times;</button>
+        <button type="submit" class="notification-close" formnovalidate aria-label="Close notification settings">&times;</button>
       </div>
-      <section id="velocity-settings" class="velocity-settings" aria-labelledby="velocity-title">
+      <section id="velocity-settings" class="velocity-settings" aria-labelledby="velocity-title" hidden>
         <h3 id="velocity-title" class="settings-section-title">Velocity thresholds</h3>
         <p id="velocity-help" class="notification-intro">Minimum votes gained per 10 minutes for each heat level. Values must be positive and increase from Warming to Inferno. Applies to cards, Keep Tabs, and Deal Bell on this browser.</p>
         <div class="velocity-thresholds">
@@ -108,28 +114,31 @@
           <label for="velocity-inferno">Inferno<input id="velocity-inferno" type="number" min="0" step="any" value="7" required aria-describedby="velocity-help" /></label>
         </div>
         <p id="velocity-status" class="notification-status" role="status" aria-live="polite"></p>
+        <p id="velocity-notification-note" class="notification-status" role="status" aria-live="polite" hidden></p>
         <div class="notification-actions velocity-actions">
           <button id="velocity-save" type="button" class="notification-primary">Save thresholds</button>
           <button id="velocity-reset" type="button" class="notification-secondary">Reset defaults</button>
         </div>
       </section>
-      <h3 class="settings-section-title">Deal Bell</h3>
-      <p class="notification-intro">Get one notification when a deal first reaches any heat level you select.</p>
-      <fieldset id="notification-thresholds" class="notification-thresholds">
-        <legend class="sr-only">Heat levels</legend>
-        <label><input type="checkbox" value="warming" /> <span>Warming</span></label>
-        <label><input type="checkbox" value="hot" /> <span>Hot</span></label>
-        <label><input type="checkbox" value="surging" /> <span>Surging</span></label>
-        <label><input type="checkbox" value="blazing" /> <span>Blazing</span></label>
-        <label><input type="checkbox" value="on fire" /> <span>On Fire</span></label>
-        <label><input type="checkbox" value="inferno" /> <span>Inferno</span></label>
-      </fieldset>
-      <p id="notification-platform-note" class="notification-platform-note" hidden></p>
-      <p id="notification-status" class="notification-status" role="status" aria-live="polite">Deal Bell is off.</p>
-      <div class="notification-actions">
-        <button id="notification-enable" type="button" class="notification-primary">Enable notifications</button>
-        <button id="notification-disable" type="button" class="notification-secondary" hidden>Turn off Deal Bell</button>
-      </div>
+      <section id="notification-panel" class="notification-panel" aria-label="Deal Bell">
+        <h3 class="settings-section-title">Deal Bell</h3>
+        <p class="notification-intro">Get one notification when a deal first reaches any heat level you select.</p>
+        <fieldset id="notification-thresholds" class="notification-thresholds">
+          <legend class="sr-only">Heat levels</legend>
+          <label><input type="checkbox" value="warming" /> <span>Warming</span></label>
+          <label><input type="checkbox" value="hot" /> <span>Hot</span></label>
+          <label><input type="checkbox" value="surging" /> <span>Surging</span></label>
+          <label><input type="checkbox" value="blazing" /> <span>Blazing</span></label>
+          <label><input type="checkbox" value="on fire" /> <span>On Fire</span></label>
+          <label><input type="checkbox" value="inferno" /> <span>Inferno</span></label>
+        </fieldset>
+        <p id="notification-platform-note" class="notification-platform-note" hidden></p>
+        <p id="notification-status" class="notification-status" role="status" aria-live="polite">Deal Bell is off.</p>
+        <div class="notification-actions">
+          <button id="notification-enable" type="button" class="notification-primary">Enable notifications</button>
+          <button id="notification-disable" type="button" class="notification-secondary" hidden>Turn off Deal Bell</button>
+        </div>
+      </section>
     </form>
   </dialog>
 

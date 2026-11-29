@@ -73,11 +73,13 @@
   }
 
   .rail-bar {
+    position: relative;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 1rem 1.5rem;
     padding-block: 1.1rem;
+    padding-inline-end: 3.25rem;
   }
 
   .rail-brand {
@@ -789,6 +791,14 @@ html.tv-display {
 }
 
 @media (max-width: 48rem) {
+  .rail-bar {
+    padding-inline-end: 0;
+  }
+
+  .rail-brand {
+    max-width: calc(100% - 3.25rem);
+  }
+
   .rail-brand-copy h1 {
     line-height: 1.1;
   }
@@ -870,6 +880,35 @@ html.tv-display {
 .rail-notification-button:hover,
 .rail-notification-button:focus-visible {
   background: #ffd262;
+}
+
+.rail-settings-button {
+  position: absolute;
+  top: 0.9rem;
+  right: 0;
+  display: grid;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-chip);
+  padding: 0;
+  background: transparent;
+  color: var(--chrome);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  cursor: pointer;
+}
+
+.rail-settings-button svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+}
+
+.rail-settings-button:hover,
+.rail-settings-button:focus-visible {
+  border-color: var(--mustard);
+  color: var(--mustard);
 }
 
 .notification-dialog {
@@ -1016,10 +1055,9 @@ html.tv-display {
   font: 700 1rem/1.4 var(--font-body);
 }
 
-.velocity-settings {
-  margin-block: 1.25rem;
-  border-bottom: 1px solid var(--control-line);
-  padding-bottom: 1.25rem;
+.velocity-settings,
+.notification-panel {
+  margin-block-start: 1.25rem;
 }
 
 .velocity-thresholds {

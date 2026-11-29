@@ -126,6 +126,8 @@ Malformed or unavailable preferences use defaults without stopping deal loading;
 Saving or receiving a cross-tab storage update reclassifies existing deals without changing numeric rates, publication identity, or server order.
 The frozen `window.DealsVelocityThresholds` adapter exposes `get()` and isolated, immediate `subscribe(listener)` updates for notification synchronization.
 Settings remains available without Web Push support, and preferences are local to this browser rather than shared across devices.
+The upper-right gear opens the velocity panel, while Deal Bell opens the notification panel within the shared dialog shell; hidden panels are excluded from keyboard navigation and closing restores focus to the corresponding opener.
+The velocity panel retains notification synchronization feedback when saved thresholds have not yet reached the installation.
 
 ### Momentum Story
 
