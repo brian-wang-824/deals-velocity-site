@@ -47,6 +47,15 @@ const POST_TIME_FORMAT_OPTIONS = {
 if (LOCAL_TIME_ZONE) POST_TIME_FORMAT_OPTIONS.timeZone = LOCAL_TIME_ZONE;
 const POST_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, POST_TIME_FORMAT_OPTIONS);
 const HAS_DOCUMENT = typeof document !== "undefined";
+const VELOCITY_THRESHOLD_KEY = "deal-velocity-thresholds-v1";
+const DEFAULT_VELOCITY_THRESHOLDS = Object.freeze({
+  warming: 12, hot: 18, surging: 24, blazing: 30, "on fire": 36, inferno: 42,
+});
+const VELOCITY_TIERS = Object.keys(DEFAULT_VELOCITY_THRESHOLDS);
+const velocityThresholdListeners = new Set();
+let velocityThresholds = readVelocityThresholds();
+let latestPublishedSnapshot = null;
+let latestPublication = null;
 
 let allDeals = [];
 let scrapedAtIso = null;
@@ -76,6 +85,150 @@ const els = HAS_DOCUMENT
       refreshStatus: document.getElementById("refresh-status"),
     }
   : {};
+
+function validateVelocityThresholds(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).length !== VELOCITY_TIERS.length) {
+    throw new TypeError("Enter a threshold for every heat level.");
+  }
+  let previous = 0;
+  const result = {};
+  VELOCITY_TIERS.forEach((tier) => {
+    const amount = value[tier];
+    if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= previous ||
+        amount > Number.MAX_SAFE_INTEGER) {
+      throw new TypeError("Use positive numbers that increase from Warming through Inferno.");
+    }
+    result[tier] = amount;
+    previous = amount;
+  });
+  return result;
+}
+
+function readVelocityThresholds() {
+  try {
+    const stored = window.localStorage.getItem(VELOCITY_THRESHOLD_KEY);
+    if (stored) {
+      const envelope = JSON.parse(stored);
+      if (envelope.version === 1) return validateVelocityThresholds(envelope.thresholds);
+    }
+  } catch (_error) {
+    // Unavailable or malformed optional preferences must not stop deal loading.
+  }
+  return Object.assign({}, DEFAULT_VELOCITY_THRESHOLDS);
+}
+
+function velocityLabelForDeal(deal, thresholds = DEFAULT_VELOCITY_THRESHOLDS) {
+  const velocity = deal.recent_velocity === null || deal.recent_velocity === undefined
+    ? deal.lifetime_velocity : deal.recent_velocity;
+  if (typeof velocity !== "number" || !Number.isFinite(velocity)) return null;
+  for (let index = VELOCITY_TIERS.length - 1; index >= 0; index -= 1) {
+    const tier = VELOCITY_TIERS[index];
+    if (velocity >= thresholds[tier]) return tier;
+  }
+  return null;
+}
+
+function hourlyThresholdFromInput(value) {
+  const amount = Number(value);
+  if (!Number.isFinite(amount) || amount <= 0) return amount;
+  // Multiply the decimal digits before converting to binary so 0.1 means exactly 0.6/hour.
+  const parts = String(amount).toLowerCase().split("e");
+  const decimal = parts[0].split(".");
+  const digits = decimal.join("");
+  const exponent = Number(parts[1] || 0) - (decimal[1] || "").length;
+  let carry = 0;
+  let product = "";
+  for (let index = digits.length - 1; index >= 0; index -= 1) {
+    const digit = Number(digits[index]) * 6 + carry;
+    product = String(digit % 10) + product;
+    carry = Math.floor(digit / 10);
+  }
+  return Number(`${carry || ""}${product}e${exponent}`);
+}
+
+function applyVelocityThresholds(deals, thresholds) {
+  return deals.map((deal) => Object.assign({}, deal, {
+    velocity_label: velocityLabelForDeal(deal, thresholds),
+  }));
+}
+
+function updateVelocityThresholds(next) {
+  if (JSON.stringify(next) === JSON.stringify(velocityThresholds)) return;
+  velocityThresholds = next;
+  if (latestPublishedSnapshot) {
+    allDeals = applyVelocityThresholds(latestPublishedSnapshot.deals, velocityThresholds);
+    renderDeals();
+    publishFeatureSnapshot({ deals: allDeals, scrapedAt: scrapedAtIso }, latestPublication, true);
+  }
+  notifyFeatureListeners(velocityThresholdListeners, Object.freeze(Object.assign({}, next)), "velocity settings listener");
+}
+
+function installVelocitySettings() {
+  window.DealsVelocityThresholds = Object.freeze({
+    get: () => Object.assign({}, velocityThresholds),
+    subscribe: (listener) => {
+      if (typeof listener !== "function") throw new TypeError("Settings listener must be a function.");
+      velocityThresholdListeners.add(listener);
+      notifyFeatureListeners(new Set([listener]), Object.freeze(Object.assign({}, velocityThresholds)), "velocity settings listener");
+      return () => velocityThresholdListeners.delete(listener);
+    },
+  });
+  const inputs = VELOCITY_TIERS.map((tier) => document.getElementById(`velocity-${tier.replace(/ /g, "-")}`));
+  const save = document.getElementById("velocity-save");
+  const reset = document.getElementById("velocity-reset");
+  const status = document.getElementById("velocity-status");
+  if (!save || !reset || !status || inputs.some((input) => !input)) return;
+  const fill = () => inputs.forEach((input, index) => {
+    const hourly = velocityThresholds[VELOCITY_TIERS[index]];
+    const perTenMinutes = hourly / 6;
+    const readable = Number(perTenMinutes.toPrecision(15));
+    input.value = String(hourlyThresholdFromInput(readable) === hourly ? readable : perTenMinutes);
+    input.removeAttribute("aria-invalid");
+  });
+  const persist = (next) => {
+    try {
+      window.localStorage.setItem(VELOCITY_THRESHOLD_KEY, JSON.stringify({ version: 1, thresholds: next }));
+    } catch (_error) {
+      status.textContent = "Thresholds could not be saved. Allow browser storage and try again.";
+      return;
+    }
+    updateVelocityThresholds(next);
+    fill();
+    status.textContent = "Velocity thresholds saved for this browser. Deal Bell syncs while online.";
+  };
+  save.addEventListener("click", () => {
+    try {
+      const next = {};
+      inputs.forEach((input, index) => { next[VELOCITY_TIERS[index]] = hourlyThresholdFromInput(input.value); });
+      persist(validateVelocityThresholds(next));
+    } catch (error) {
+      status.textContent = error.message;
+      let previous = 0;
+      const invalid = inputs.find((input) => {
+        const value = Number(input.value);
+        const valid = input.value.trim() && Number.isFinite(value) && value > previous && hourlyThresholdFromInput(input.value) <= Number.MAX_SAFE_INTEGER;
+        previous = value;
+        return !valid;
+      });
+      if (invalid) {
+        invalid.setAttribute("aria-invalid", "true");
+        invalid.focus();
+      }
+    }
+  });
+  reset.addEventListener("click", () => persist(Object.assign({}, DEFAULT_VELOCITY_THRESHOLDS)));
+  const opener = document.getElementById("notification-settings-button");
+  if (opener) opener.addEventListener("click", () => { fill(); status.textContent = ""; });
+  if (typeof window.addEventListener === "function") window.addEventListener("storage", (event) => {
+    if (event.key === VELOCITY_THRESHOLD_KEY || event.key === null) {
+      updateVelocityThresholds(readVelocityThresholds());
+      fill();
+      status.textContent = "Velocity thresholds updated from another tab.";
+    }
+  });
+  fill();
+}
 
 function escapeHtml(str) {
   return String(str == null ? "" : str)
@@ -613,6 +766,7 @@ function createFeatureSnapshotDescriptor(snapshot, version) {
     version,
     scrapedAt: snapshot.scrapedAt,
     deals: clonedDeals,
+    heatThresholds: Object.freeze(VELOCITY_TIERS.map((tier) => velocityThresholds[tier])),
   });
 }
 
@@ -659,8 +813,8 @@ function queueFeatureViewOwnerNotification(ownerId) {
   }
 }
 
-function publishFeatureSnapshot(snapshot, publication) {
-  if (currentFeatureSnapshot && currentFeatureSnapshot.version === publication.version) return;
+function publishFeatureSnapshot(snapshot, publication, settingsChanged) {
+  if (!settingsChanged && currentFeatureSnapshot && currentFeatureSnapshot.version === publication.version) return;
 
   let descriptor;
   try {
@@ -1187,12 +1341,14 @@ function getPublishedDealsLoader() {
       fetchImpl: (url, options) => fetch(url, options),
       onSnapshot: (snapshot, publication) => {
         // Validate the complete snapshot before swapping either piece of UI state.
-        allDeals = snapshot.deals;
+        latestPublishedSnapshot = snapshot;
+        latestPublication = publication;
+        allDeals = applyVelocityThresholds(snapshot.deals, velocityThresholds);
         scrapedAtIso = snapshot.scrapedAt;
         dealsViewState = "ready";
         renderDeals();
         renderCountdown();
-        publishFeatureSnapshot(snapshot, publication);
+        publishFeatureSnapshot({ deals: allDeals, scrapedAt: snapshot.scrapedAt }, publication);
       },
     });
   }
@@ -1249,6 +1405,7 @@ async function loadDeals(options) {
 
 if (HAS_DOCUMENT) {
   installFeatureApi();
+  installVelocitySettings();
   els.search.addEventListener("input", () => {
     currentPage = 1;
     renderDeals();
@@ -1268,6 +1425,11 @@ if (HAS_DOCUMENT) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    DEFAULT_VELOCITY_THRESHOLDS,
+    validateVelocityThresholds,
+    velocityLabelForDeal,
+    hourlyThresholdFromInput,
+    applyVelocityThresholds,
     classifyPrice,
     formatDelta,
     formatDiscount,

@@ -72,7 +72,7 @@
         </select>
 
         <button id="notification-settings-button" type="button" class="rail-notification-button" aria-haspopup="dialog">
-          Deal Bell
+          Settings
         </button>
       </div>
     </div>
@@ -91,11 +91,29 @@
     <form method="dialog" class="notification-dialog-shell">
       <div class="notification-dialog-header">
         <div>
-          <p class="notification-kicker">Ticket notifications</p>
-          <h2 id="notification-title">Choose when the bell rings</h2>
+          <p class="notification-kicker">Your ticket counter</p>
+          <h2 id="notification-title">Settings</h2>
         </div>
-        <button type="submit" class="notification-close" aria-label="Close notification settings">&times;</button>
+        <button type="submit" class="notification-close" formnovalidate aria-label="Close settings">&times;</button>
       </div>
+      <section id="velocity-settings" class="velocity-settings" aria-labelledby="velocity-title">
+        <h3 id="velocity-title" class="settings-section-title">Velocity thresholds</h3>
+        <p id="velocity-help" class="notification-intro">Minimum votes gained per 10 minutes for each heat level. Values must be positive and increase from Warming to Inferno. Applies to cards, Keep Tabs, and Deal Bell on this browser.</p>
+        <div class="velocity-thresholds">
+          <label for="velocity-warming">Warming<input id="velocity-warming" type="number" min="0" step="any" value="2" required aria-describedby="velocity-help" /></label>
+          <label for="velocity-hot">Hot<input id="velocity-hot" type="number" min="0" step="any" value="3" required aria-describedby="velocity-help" /></label>
+          <label for="velocity-surging">Surging<input id="velocity-surging" type="number" min="0" step="any" value="4" required aria-describedby="velocity-help" /></label>
+          <label for="velocity-blazing">Blazing<input id="velocity-blazing" type="number" min="0" step="any" value="5" required aria-describedby="velocity-help" /></label>
+          <label for="velocity-on-fire">On Fire<input id="velocity-on-fire" type="number" min="0" step="any" value="6" required aria-describedby="velocity-help" /></label>
+          <label for="velocity-inferno">Inferno<input id="velocity-inferno" type="number" min="0" step="any" value="7" required aria-describedby="velocity-help" /></label>
+        </div>
+        <p id="velocity-status" class="notification-status" role="status" aria-live="polite"></p>
+        <div class="notification-actions velocity-actions">
+          <button id="velocity-save" type="button" class="notification-primary">Save thresholds</button>
+          <button id="velocity-reset" type="button" class="notification-secondary">Reset defaults</button>
+        </div>
+      </section>
+      <h3 class="settings-section-title">Deal Bell</h3>
       <p class="notification-intro">Get one notification when a deal first reaches any heat level you select.</p>
       <fieldset id="notification-thresholds" class="notification-thresholds">
         <legend class="sr-only">Heat levels</legend>

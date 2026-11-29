@@ -5,6 +5,19 @@ const vm = require("vm");
 
 const source = fs.readFileSync(path.join(__dirname, "../public/notifications.js"), "utf8");
 const thresholdValues = ["warming", "hot", "surging", "blazing", "on fire", "inferno"];
+const defaultVelocityThresholds = {
+  warming: 12, hot: 18, surging: 24, blazing: 30, "on fire": 36, inferno: 42,
+};
+
+function velocitySettings(initial = defaultVelocityThresholds) {
+  let value = { ...initial };
+  const listeners = [];
+  return {
+    get() { return { ...value }; },
+    subscribe(listener) { listeners.push(listener); listener(this.get()); },
+    set(next) { value = { ...next }; listeners.forEach((listener) => listener(this.get())); },
+  };
+}
 
 function deferred() {
   let resolve;
@@ -78,11 +91,15 @@ function assertSavedInstallation(storage, expected) {
     "the acknowledged private Radar projection is stored with the installation",
   );
   const comparable = Object.assign({}, actual);
+  assert.deepEqual(actual.velocityThresholds, expected.velocityThresholds || defaultVelocityThresholds,
+    "the acknowledged numeric thresholds are stored with the installation");
   delete comparable.validatedAt;
   delete comparable.intentToken;
   delete comparable.radarRules;
+  delete comparable.velocityThresholds;
   const expectedComparable = Object.assign({}, expected);
   delete expectedComparable.radarRules;
+  delete expectedComparable.velocityThresholds;
   assert.deepEqual(comparable, expectedComparable);
 }
 
@@ -95,6 +112,7 @@ function createHarness(options = {}) {
   if (options.installation) {
     storage.set("deal-alert-installation-v1", JSON.stringify(Object.assign({
       endpoint: originalEndpoint,
+      velocityThresholds: options.legacyVelocityThresholds ? undefined : defaultVelocityThresholds,
     }, options.installation)));
   }
 
@@ -230,6 +248,7 @@ function createHarness(options = {}) {
   if (options.locks) navigator.locks = options.locks;
   const windowListeners = {};
   const window = {
+    DealsVelocityThresholds: options.velocitySettings || velocitySettings(),
     NOTIFICATION_CONFIG: {
       edgeFunctionUrl: "https://api.test/notifications",
       vapidPublicKey: "AQIDBA",
@@ -2437,6 +2456,142 @@ async function testFallbackModalContainsFocusAndBackgroundActions() {
   assert.equal(native.background.getAttribute("aria-hidden"), null);
 }
 
+async function testCustomVelocityThresholdsEnrollAndPersist() {
+  const custom = { warming: 6, hot: 12, surging: 18, blazing: 24, "on fire": 30, inferno: 36 };
+  const settings = velocitySettings(custom);
+  const harness = createHarness({ hasSubscription: false, velocitySettings: settings });
+  await flush();
+  assert.equal(harness.calls.length, 0);
+  harness.input("hot").checked = true;
+  await harness.elements["notification-enable"].emit("click");
+  assert.deepEqual(harness.calls[0].body.velocityThresholds, custom);
+  assert.deepEqual(harness.calls[0].body.thresholds, ["hot"]);
+  assertSavedInstallation(harness.storage, {
+    installationId: "new-installation", managementSecret: "new-secret",
+    thresholds: ["hot"], velocityThresholds: custom, endpoint: "https://push.test/replacement-1",
+  });
+}
+
+async function testLegacyVelocityThresholdsReconcileWithoutAnotherPrompt() {
+  const harness = createHarness({
+    legacyVelocityThresholds: true,
+    installation: { installationId: "saved", managementSecret: "secret", thresholds: ["hot"], validatedAt: Date.now() },
+  });
+  await flush();
+  assert.equal(harness.calls.length, 1, "older installations acquire numeric defaults despite the validation cache");
+  assert.deepEqual(harness.calls[0].body.velocityThresholds, defaultVelocityThresholds);
+  assert.equal(harness.counters.permission, 0);
+  assert.equal(harness.counters.subscribe, 0);
+}
+
+async function testVelocitySettingsSyncAndRetryKeepPreviousAcknowledgement() {
+  const settings = velocitySettings();
+  const custom = { ...defaultVelocityThresholds, hot: 17 };
+  const harness = createHarness({
+    velocitySettings: settings,
+    installation: { installationId: "saved", managementSecret: "secret", thresholds: ["hot"], validatedAt: Date.now() },
+    async fetch(_call, number) {
+      return number === 1 ? response(503, { error: "Offline" })
+        : response(200, { installationId: "saved", managementSecret: null });
+    },
+  });
+  await flush();
+  assert.equal(harness.calls.length, 0, "current acknowledged values honor the reconciliation cache");
+  settings.set(custom);
+  await flush();
+  assert.equal(harness.calls.length, 1);
+  assert.deepEqual(harness.calls[0].body.velocityThresholds, custom);
+  assert.deepEqual(harness.calls[0].body.thresholds, ["hot"]);
+  assert.deepEqual(JSON.parse(harness.storage.get("deal-alert-installation-v1")).velocityThresholds, defaultVelocityThresholds);
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "pending");
+  assert.match(harness.elements["notification-status"].textContent, /previous notification settings may still be active/);
+  await harness.window.emit("focus");
+  await flush();
+  assert.equal(harness.calls.length, 2, "the latest local thresholds are retried on normal refresh");
+  assert.deepEqual(harness.calls[1].body.velocityThresholds, custom);
+  assert.deepEqual(JSON.parse(harness.storage.get("deal-alert-installation-v1")).velocityThresholds, custom);
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "synced");
+  assert.equal(harness.counters.permission, 0);
+  assert.equal(harness.counters.subscribe, 0);
+}
+
+async function testLatestVelocitySettingsWinDuringInFlightReconciliation() {
+  const settings = velocitySettings();
+  const pending = deferred();
+  const first = { ...defaultVelocityThresholds, warming: 11 };
+  const latest = { ...defaultVelocityThresholds, warming: 10 };
+  const harness = createHarness({
+    velocitySettings: settings,
+    legacyVelocityThresholds: true,
+    installation: { installationId: "saved", managementSecret: "secret", thresholds: ["hot"], validatedAt: Date.now() },
+    async fetch(_call, number) {
+      return number === 1 ? pending.promise : response(200, { installationId: "saved", managementSecret: null });
+    },
+  });
+  await flush();
+  assert.equal(harness.calls.length, 1, "the legacy repair is in flight");
+  settings.set(first);
+  settings.set(latest);
+  await flush();
+  assert.equal(harness.calls.length, 1, "new settings wait behind the existing mutation");
+  pending.resolve(response(200, { installationId: "saved", managementSecret: null }));
+  await flush();
+  await flush();
+  assert.equal(harness.calls.length, 2);
+  assert.deepEqual(harness.calls[1].body.velocityThresholds, latest);
+  assert.deepEqual(JSON.parse(harness.storage.get("deal-alert-installation-v1")).velocityThresholds, latest);
+  assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "synced");
+}
+
+async function testVelocitySettingsNeverEnrollDisabledNotifications() {
+  for (const missingApi of [undefined, "PushManager"]) {
+    const settings = velocitySettings();
+    const harness = createHarness({ hasSubscription: false, velocitySettings: settings, missingApi });
+    await flush();
+    settings.set({ ...defaultVelocityThresholds, warming: 11 });
+    await flush();
+    assert.equal(harness.calls.length, 0);
+    assert.equal(harness.counters.permission, 0);
+    assert.equal(harness.counters.subscribe, 0);
+    assert.equal(harness.storage.has("deal-alert-installation-v1"), false);
+    assert.equal(harness.window.DealNotifications.getPublicState().syncStatus, "synced");
+  }
+}
+
+async function testLatestVelocitySettingsWinDuringExplicitEnrollment() {
+  const settings = velocitySettings();
+  const pending = deferred();
+  const latest = { ...defaultVelocityThresholds, warming: 11 };
+  const harness = createHarness({
+    hasSubscription: false, velocitySettings: settings,
+    async fetch(call, number) {
+      return number === 1 ? pending.promise
+        : response(200, { installationId: call.body.installationId, managementSecret: null,
+          velocityThresholds: call.body.velocityThresholds });
+    },
+  });
+  await flush();
+  harness.input("hot").checked = true;
+  const enabling = harness.elements["notification-enable"].emit("click");
+  await flush();
+  assert.equal(harness.calls.length, 1);
+  settings.set(latest);
+  await flush();
+  assert.equal(harness.calls.length, 1);
+  pending.resolve(response(200, { installationId: "new-installation", managementSecret: "new-secret",
+    velocityThresholds: defaultVelocityThresholds }));
+  await enabling;
+  await flush();
+  await flush();
+  assert.equal(harness.calls.length, 2);
+  assert.deepEqual(harness.calls[0].body.velocityThresholds, defaultVelocityThresholds,
+    "a late reply acknowledges the exact values sent with that request");
+  assert.deepEqual(harness.calls[1].body.velocityThresholds, latest);
+  assert.deepEqual(harness.calls[1].body.thresholds, ["hot"]);
+  assert.deepEqual(JSON.parse(harness.storage.get("deal-alert-installation-v1")).velocityThresholds, latest);
+  assert.equal(harness.counters.subscribe, 1, "a numeric preference change does not rotate the subscription");
+}
+
 async function testUnsupportedCapabilitiesDisableEnrollmentButPreserveCleanup() {
   for (const missingApi of ["Notification", "PushManager", "serviceWorker", "denied serviceWorker"]) {
     const harness = createHarness({
@@ -2482,6 +2637,12 @@ async function testUnsupportedCapabilitiesDisableEnrollmentButPreserveCleanup() 
 }
 
 (async function run() {
+  await runTest("custom velocity thresholds enroll and persist", testCustomVelocityThresholdsEnrollAndPersist);
+  await runTest("legacy velocity thresholds reconcile without prompting", testLegacyVelocityThresholdsReconcileWithoutAnotherPrompt);
+  await runTest("velocity settings sync and retry retain acknowledged state", testVelocitySettingsSyncAndRetryKeepPreviousAcknowledgement);
+  await runTest("latest velocity settings win during reconciliation", testLatestVelocitySettingsWinDuringInFlightReconciliation);
+  await runTest("velocity settings never enroll disabled notifications", testVelocitySettingsNeverEnrollDisabledNotifications);
+  await runTest("latest velocity settings win during enrollment", testLatestVelocitySettingsWinDuringExplicitEnrollment);
   await runTest("malformed Disable cleanup preserves valid neighbors", testMalformedDisableCleanupPreservesValidNeighborsAndCompletes);
   await runTest("malformed Disable cleanup retains valid remote retries", testMalformedDisableCleanupRetainsValidRemoteFailuresUntilRetry);
   await runTest("malformed Disable cleanup preserves local unsubscribe gating", testMalformedDisableCleanupStillRequiresLocalUnsubscribe);

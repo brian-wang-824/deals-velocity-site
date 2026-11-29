@@ -106,7 +106,7 @@ class TestEnrichDealsWithVelocity(unittest.TestCase):
         self.assertEqual(deal["vote_delta"], 12)
         self.assertEqual(deal["recent_velocity"], 12.0)
         self.assertEqual(deal["lifetime_velocity"], 12.0)
-        self.assertEqual(deal["velocity_label"], "hot")
+        self.assertEqual(deal["velocity_label"], "warming")
 
     def test_unsafe_vote_delta_is_null_without_losing_valid_vote_observations(self):
         scraped_at = "2026-06-22T13:00:00Z"
@@ -171,7 +171,7 @@ class TestEnrichDealsWithVelocity(unittest.TestCase):
         deal = enrich_deals_with_velocity([_deal("1", 30)], scraped_at, snapshots)[0]
         self.assertEqual(deal["recent_velocity"], 20.0)
         self.assertEqual(deal["lifetime_velocity"], 10.0)
-        self.assertEqual(deal["velocity_label"], "surging")
+        self.assertEqual(deal["velocity_label"], "hot")
 
     def test_discount_percentage_calculated(self):
         scraped_at = "2026-06-22T12:00:00Z"
@@ -290,16 +290,29 @@ class TestComputeVelocityAndLabels(unittest.TestCase):
         self.assertIsNone(compute_velocity(10, datetime(2026, 1, 1, 12), None, None))
 
     def test_velocity_label_thresholds(self):
-        self.assertEqual(_velocity_label(36, None), "inferno")
-        self.assertEqual(_velocity_label(30, None), "on fire")
-        self.assertEqual(_velocity_label(24, None), "blazing")
-        self.assertEqual(_velocity_label(18, None), "surging")
-        self.assertEqual(_velocity_label(12, None), "hot")
-        self.assertEqual(_velocity_label(6, None), "warming")
+        tiers = [
+            (12, "warming", None),
+            (18, "hot", "warming"),
+            (24, "surging", "hot"),
+            (30, "blazing", "surging"),
+            (36, "on fire", "blazing"),
+            (42, "inferno", "on fire"),
+        ]
+        for threshold, label, previous_label in tiers:
+            with self.subTest(threshold=threshold):
+                self.assertEqual(_velocity_label(threshold - 1, None), previous_label)
+                self.assertEqual(_velocity_label(threshold - 0.01, None), previous_label)
+                self.assertEqual(_velocity_label(threshold, None), label)
+                self.assertEqual(_velocity_label(threshold + 0.01, None), label)
+                self.assertEqual(_velocity_label(None, threshold), label)
         self.assertIsNone(_velocity_label(0.5, None))
         self.assertIsNone(_velocity_label(0, None))
         self.assertIsNone(_velocity_label(-1, None))
         self.assertIsNone(_velocity_label(None, None))
+
+    def test_recent_velocity_takes_precedence_over_lifetime_for_heat(self):
+        self.assertEqual(_velocity_label(12, 42), "warming")
+        self.assertIsNone(_velocity_label(0, 42))
 
     def test_irregular_scrape_interval_uses_hourly_velocity(self):
         scraped_at = "2026-06-22T12:15:00Z"
@@ -310,7 +323,7 @@ class TestComputeVelocityAndLabels(unittest.TestCase):
         deal = enrich_deals_with_velocity([_deal("1", 13)], scraped_at, snapshots)[0]
         self.assertEqual(deal["vote_delta"], 3)
         self.assertEqual(deal["recent_velocity"], 12.0)
-        self.assertEqual(deal["velocity_label"], "hot")
+        self.assertEqual(deal["velocity_label"], "warming")
 
 
 if __name__ == "__main__":

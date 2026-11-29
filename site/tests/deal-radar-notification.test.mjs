@@ -341,7 +341,7 @@ const edgeSource = fs.readFileSync(
 );
 assert.ok(edgeSource.indexOf("readBoundedJsonRequest(req)") < edgeSource.indexOf("return await subscribe(req, parsed.value)"));
 assert.match(edgeSource, /existing\?\.radar_rules \|\| \{ version: 1, rules: \[\] \}/);
-assert.match(edgeSource, /select\("id,thresholds,radar_rules"\)/);
+assert.match(edgeSource, /select\("id,thresholds,radar_rules,velocity_thresholds"\)/);
 assert.equal(edgeSource.includes("console.error(body"), false);
 assert.equal(edgeSource.includes("console.log(body"), false);
 assert.match(edgeSource, /console\.error\("Could not save push subscription", \{ code: error\.code \}\)/);

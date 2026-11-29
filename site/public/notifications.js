@@ -5,6 +5,11 @@
   var PROVISIONAL_STORAGE_KEY = "deal-alert-installation-provisional-v1";
   var INTENT_STORAGE_KEY = "deal-alert-notification-intent-v1";
   var ALLOWED_THRESHOLDS = ["warming", "hot", "surging", "blazing", "on fire", "inferno"];
+  var DEFAULT_VELOCITY_THRESHOLDS = {
+    warming: 12, hot: 18, surging: 24, blazing: 30, "on fire": 36, inferno: 42,
+  };
+  var velocitySyncQueued = false;
+  var velocitySyncRunning = false;
   var config = window.NOTIFICATION_CONFIG || {};
   var API_TIMEOUT_MS = Number(config.apiTimeoutMs) > 0 ? Number(config.apiTimeoutMs) : 15000;
   var dialog = document.getElementById("notification-settings");
@@ -43,6 +48,7 @@
   ];
   var UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   var TERMINAL_INTENT_ERROR_CODES = {
+    invalid_velocity_thresholds: true,
     invalid_radar_rules: true,
     radar_rules_too_large: true,
     request_too_large: true,
@@ -214,14 +220,73 @@
     return normalizeThresholds(installation && installation.thresholds);
   }
 
+  function validVelocityThresholds(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        Object.keys(value).length !== ALLOWED_THRESHOLDS.length) return false;
+    var previous = 0;
+    return ALLOWED_THRESHOLDS.every(function (heat) {
+      var threshold = value[heat];
+      var valid = typeof threshold === "number" && Number.isFinite(threshold) &&
+        threshold > previous && threshold <= Number.MAX_SAFE_INTEGER;
+      previous = threshold;
+      return valid;
+    });
+  }
+
+  function currentVelocityThresholds() {
+    var value = DEFAULT_VELOCITY_THRESHOLDS;
+    try {
+      if (window.DealsVelocityThresholds && typeof window.DealsVelocityThresholds.get === "function") {
+        var saved = window.DealsVelocityThresholds.get();
+        if (validVelocityThresholds(saved)) value = saved;
+      }
+    } catch (_error) {}
+    var copy = {};
+    ALLOWED_THRESHOLDS.forEach(function (heat) { copy[heat] = value[heat]; });
+    return copy;
+  }
+
+  function velocityThresholdsEqual(left, right) {
+    return validVelocityThresholds(left) && validVelocityThresholds(right) &&
+      ALLOWED_THRESHOLDS.every(function (heat) { return left[heat] === right[heat]; });
+  }
+
+  function installationHasCurrentVelocityThresholds(installation) {
+    return Boolean(installation && velocityThresholdsEqual(
+      installation.velocityThresholds, currentVelocityThresholds(),
+    ));
+  }
+
+  async function flushVelocitySync() {
+    if (velocitySyncRunning || userActionInProgress || !velocitySyncQueued) return;
+    velocitySyncRunning = true;
+    try {
+      while (velocitySyncQueued && !userActionInProgress) {
+        velocitySyncQueued = false;
+        await refreshState();
+      }
+    } finally {
+      velocitySyncRunning = false;
+    }
+  }
+
+  function requestVelocitySync() {
+    velocitySyncQueued = true;
+    publishPublicState();
+    flushVelocitySync().catch(function () {});
+  }
+
   function createPublicState() {
     var desired = desiredRadarRules();
     var acknowledged = acknowledgedRadarRules();
     var intent = readIntent();
     var cleanupPending = disableCleanupIsPending(intent);
+    var installation = readInstallation() || readProvisionalInstallation();
+    var velocityPending = installation && !(intent && intent.kind === "disable") &&
+      !installationHasCurrentVelocityThresholds(installation);
     var syncStatus = cleanupPending
       ? intent.state === "error" ? "error" : "pending"
-      : radarRulesEqual(desired, acknowledged) ? "synced"
+      : radarRulesEqual(desired, acknowledged) && !velocityPending ? "synced"
         : intent && intent.state === "error" ? "error" : "pending";
     return deepFreeze({
       supported: isSupported(),
@@ -656,6 +721,7 @@
       installation && committedInstallation && sameCredentials(installation, committedInstallation) &&
       subscription && notificationPermission() === "granted" &&
       installation.endpoint === subscription.endpoint && installationMatchesCurrentIntent(installation) &&
+      installationHasCurrentVelocityThresholds(installation) &&
       !reconciliationError
     );
     enableButton.textContent = active ? "Save selections" : "Enable notifications";
@@ -877,7 +943,8 @@
     }
     var endpointChanged = !installation || installation.endpoint !== subscription.endpoint;
     var visibleIntentMatches = !visibleIntent || Boolean(installation && installation.intentToken === visibleIntent.token);
-    if (installation && !endpointChanged && visibleIntentMatches && subscriptionHasCurrentVapidKey(subscription) &&
+    if (installation && !endpointChanged && visibleIntentMatches && installationHasCurrentVelocityThresholds(installation) &&
+        subscriptionHasCurrentVapidKey(subscription) &&
         Date.now() - Number(installation.validatedAt || 0) < RECONCILE_INTERVAL_MS) {
       return { installation: installation, subscription: subscription };
     }
@@ -915,6 +982,7 @@
         currentInstallation && currentInstallation.intentToken === operationIntent.token
       );
       if (currentInstallation && !endpointChanged && operationIntentMatches &&
+          installationHasCurrentVelocityThresholds(currentInstallation) &&
           Date.now() - Number(currentInstallation.validatedAt || 0) < RECONCILE_INTERVAL_MS) {
         return { installation: currentInstallation, subscription: currentSubscription };
       }
@@ -927,6 +995,7 @@
         ? validateRadarRules(operationIntent.radarRules)
         : radarRulesForInstallation(currentInstallation);
       if (!selected.length && !radarRules.rules.length) throw new Error("Stored notification settings are incomplete.");
+      var velocityThresholds = currentVelocityThresholds();
       var result;
       try {
         result = await api("/subscribe", {
@@ -935,6 +1004,7 @@
           subscription: subscriptionJson(currentSubscription),
           thresholds: selected,
           radarRules: radarRules,
+          velocityThresholds: velocityThresholds,
         });
       } catch (error) {
         if (!isStaleInstallationError(error) && !(!currentInstallation && isEndpointConflictError(error))) throw error;
@@ -958,6 +1028,7 @@
           subscription: subscriptionJson(currentSubscription),
           thresholds: selected,
           radarRules: radarRules,
+          velocityThresholds: velocityThresholds,
         });
       }
 
@@ -973,6 +1044,7 @@
         managementSecret: managementSecret,
         thresholds: selected,
         radarRules: radarRules,
+        velocityThresholds: velocityThresholds,
         endpoint: currentSubscription.endpoint,
         validatedAt: Date.now(),
         intentToken: operationIntent ? operationIntent.token : null,
@@ -981,6 +1053,7 @@
         return await settleSupersededInstallation(registration, currentSubscription, savedInstallation);
       }
       await persistInstallation(savedInstallation, currentSubscription);
+      if (!installationHasCurrentVelocityThresholds(savedInstallation)) velocitySyncQueued = true;
       if (operationIntent && intentIsCurrent(operationIntent)) completeIntent(operationIntent);
       publishPublicState();
       return { installation: savedInstallation, subscription: currentSubscription };
@@ -990,6 +1063,7 @@
       return await reconciliationPromise;
     } finally {
       reconciliationPromise = null;
+      flushVelocitySync().catch(function () {});
     }
   }
 
@@ -1037,12 +1111,14 @@
       if (!intentIsCurrent(intent)) return false;
       var thresholds = normalizeThresholds(intent.thresholds);
       var radarRules = validateRadarRules(intent.radarRules);
+      var velocityThresholds = currentVelocityThresholds();
       var requestBody = {
         installationId: installation ? installation.installationId : null,
         managementSecret: installation ? installation.managementSecret : null,
         subscription: subscriptionJson(subscription),
         thresholds: thresholds,
         radarRules: radarRules,
+        velocityThresholds: velocityThresholds,
       };
       var result;
       try {
@@ -1063,6 +1139,7 @@
           subscription: subscriptionJson(subscription),
           thresholds: thresholds,
           radarRules: radarRules,
+          velocityThresholds: velocityThresholds,
         });
       }
       var managementSecret = result.managementSecret;
@@ -1077,6 +1154,7 @@
         managementSecret: managementSecret,
         thresholds: thresholds,
         radarRules: radarRules,
+        velocityThresholds: velocityThresholds,
         endpoint: subscription.endpoint,
         validatedAt: Date.now(),
         intentToken: intent.token,
@@ -1086,6 +1164,7 @@
         return false;
       }
       await persistInstallation(savedInstallation, subscription);
+      if (!installationHasCurrentVelocityThresholds(savedInstallation)) velocitySyncQueued = true;
       completeIntent(intent);
       return true;
     });
@@ -1107,6 +1186,7 @@
       userActionInProgress = false;
       setBusy(false);
       refreshState({ preserveStatus: true, skipReconciliation: true }).catch(function () {});
+      flushVelocitySync().catch(function () {});
     }
   }
 
@@ -1375,6 +1455,16 @@
   window.addEventListener("focus", function () {
     refreshState().catch(function () {});
   });
+  if (window.DealsVelocityThresholds && typeof window.DealsVelocityThresholds.subscribe === "function") {
+    var initialVelocityState = true;
+    window.DealsVelocityThresholds.subscribe(function () {
+      if (initialVelocityState) {
+        initialVelocityState = false;
+        return;
+      }
+      requestVelocitySync();
+    });
+  }
   refreshState().catch(function () {});
 
   if (typeof module !== "undefined") {

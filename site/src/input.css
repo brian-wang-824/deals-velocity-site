@@ -1011,6 +1011,67 @@ html.tv-display {
   color: #f5f1e8;
 }
 
+.settings-section-title {
+  margin: 0;
+  font: 700 1rem/1.4 var(--font-body);
+}
+
+.velocity-settings {
+  margin-block: 1.25rem;
+  border-bottom: 1px solid var(--control-line);
+  padding-bottom: 1.25rem;
+}
+
+.velocity-thresholds {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem 1rem;
+}
+
+.velocity-thresholds label {
+  display: grid;
+  min-width: 0;
+  gap: 0.35rem;
+  font: 700 0.75rem/1.4 var(--font-ticket);
+}
+
+.velocity-thresholds input {
+  width: 100%;
+  min-width: 0;
+  min-height: 2.7rem;
+  border: 1px solid var(--control-line);
+  border-radius: 0.35rem;
+  padding: 0.55rem 0.65rem;
+  background: var(--ink);
+  color: var(--paper);
+  font: 400 1rem/1.4 var(--font-ticket);
+}
+
+.velocity-thresholds input[aria-invalid="true"] {
+  border-color: var(--mustard);
+  border-width: 2px;
+}
+
+.velocity-actions {
+  flex-wrap: wrap;
+}
+
+.tv-display .velocity-thresholds input,
+.tv-display .notification-primary,
+.tv-display .notification-secondary {
+  min-height: 3rem;
+}
+
 @media (max-width: 30rem) {
   .notification-thresholds { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 22rem) {
+  .velocity-thresholds { grid-template-columns: 1fr; }
+}
+
+@media (forced-colors: active) {
+  .velocity-thresholds input[aria-invalid="true"] {
+    border: 2px dashed Highlight;
+  }
 }

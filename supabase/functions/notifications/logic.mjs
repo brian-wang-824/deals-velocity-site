@@ -1,5 +1,48 @@
 export const ALLOWED_THRESHOLDS = ["warming", "hot", "surging", "blazing", "on fire", "inferno"];
 
+export const DEFAULT_VELOCITY_THRESHOLDS = Object.freeze({
+  warming: 12, hot: 18, surging: 24, blazing: 30, "on fire": 36, inferno: 42,
+});
+
+export function validateVelocityThresholds(value) {
+  if (!isPlainObject(value) || Object.keys(value).length !== ALLOWED_THRESHOLDS.length) {
+    throw Object.assign(new TypeError("Invalid velocity thresholds."), { code: "invalid_velocity_thresholds" });
+  }
+  const result = {};
+  let previous = 0;
+  for (const label of ALLOWED_THRESHOLDS) {
+    const threshold = value[label];
+    if (!Object.prototype.hasOwnProperty.call(value, label) || typeof threshold !== "number" ||
+        !Number.isFinite(threshold) || threshold <= previous || threshold > Number.MAX_SAFE_INTEGER) {
+      throw Object.assign(new TypeError("Invalid velocity thresholds."), { code: "invalid_velocity_thresholds" });
+    }
+    result[label] = threshold;
+    previous = threshold;
+  }
+  return result;
+}
+
+export function velocityObservation(deal) {
+  const hasMetrics = Object.prototype.hasOwnProperty.call(deal, "recent_velocity") ||
+    Object.prototype.hasOwnProperty.call(deal, "lifetime_velocity");
+  const recent = deal.recent_velocity;
+  const lifetime = deal.lifetime_velocity;
+  return {
+    has_velocity_metrics: hasMetrics,
+    effective_velocity: typeof recent === "number" && Number.isFinite(recent) ? recent
+      : typeof lifetime === "number" && Number.isFinite(lifetime) ? lifetime : null,
+  };
+}
+
+function heatForVelocity(velocity, thresholds) {
+  if (velocity === null) return "";
+  for (let index = ALLOWED_THRESHOLDS.length - 1; index >= 0; index -= 1) {
+    const label = ALLOWED_THRESHOLDS[index];
+    if (velocity >= thresholds[label]) return label;
+  }
+  return "";
+}
+
 export const MAX_RADAR_ENVELOPE_BYTES = 8 * 1024;
 export const MAX_SUBSCRIBE_REQUEST_BYTES = 32 * 1024;
 // The Python dispatcher ASCII-escapes Unicode, which can triple a valid
@@ -356,22 +399,35 @@ export function notificationPayload(deal, metadata = {}) {
   throw new RangeError("Notification payload exceeds the delivery limit.");
 }
 
-export function deliveriesForTransitions(transitions, subscriptions) {
+export function deliveriesForTransitions(transitions, subscriptions, priorByThread = null) {
   if (!transitions.length) return [];
   // Preparation is local to this call because callers may mutate their inputs between observations.
   const preparedSubscriptions = subscriptions.map((subscription) => ({
     subscription,
+    velocityThresholds: validateVelocityThresholds(subscription.velocity_thresholds || DEFAULT_VELOCITY_THRESHOLDS),
     rules: subscription.radar_rules && Array.isArray(subscription.radar_rules.rules)
       ? subscription.radar_rules.rules.map(prepareRadarRule) : [],
   }));
   const needsPrice = preparedSubscriptions.some((entry) => entry.rules.some((rule) => rule.maxSimplePriceCents !== null));
   const deliveries = [];
   for (const deal of transitions) {
-    const velocityLabel = String(deal.velocity_label || "");
     const threadId = String(deal.thread_id);
+    const observation = velocityObservation(deal);
+    const prior = priorByThread && priorByThread.get(threadId);
     let preparedDeal = null;
     const payloads = new Map();
-    for (const { subscription, rules } of preparedSubscriptions) {
+    for (const { subscription, rules, velocityThresholds } of preparedSubscriptions) {
+      const velocityLabel = observation.has_velocity_metrics
+        ? heatForVelocity(observation.effective_velocity, velocityThresholds) : String(deal.velocity_label || "");
+      if (priorByThread) {
+        // Migrated legacy rows have no numeric comparison for custom settings.
+        // Seed the first real metric observation rather than inventing a crossing.
+        if (observation.has_velocity_metrics && prior && !prior.has_velocity_metrics &&
+            subscription.velocity_thresholds) continue;
+        const priorLabel = observation.has_velocity_metrics && prior?.has_velocity_metrics
+          ? heatForVelocity(prior.effective_velocity, velocityThresholds) : prior?.velocity_label;
+        if (!enteredHigherHeat(priorLabel, velocityLabel)) continue;
+      }
       const broadMatch = Array.isArray(subscription.thresholds) &&
         subscription.thresholds.includes(velocityLabel);
       let radarCount = 0;
@@ -384,14 +440,16 @@ export function deliveriesForTransitions(transitions, subscriptions) {
       if (!broadMatch && !radarCount) continue;
       const source = broadMatch && radarCount ? "both" : radarCount ? "radar" : "threshold";
       const payloadKey = `${source}:${radarCount}`;
-      if (!payloads.has(payloadKey)) {
-        payloads.set(payloadKey, notificationPayload(deal, { source, matched_rule_count: radarCount }));
+      const personalizedPayloadKey = `${velocityLabel}:${payloadKey}`;
+      if (!payloads.has(personalizedPayloadKey)) {
+        payloads.set(personalizedPayloadKey, notificationPayload({ ...deal, velocity_label: velocityLabel },
+          { source, matched_rule_count: radarCount }));
       }
       deliveries.push({
         subscription_id: subscription.id,
         thread_id: threadId,
         velocity_label: velocityLabel,
-        payload: { ...payloads.get(payloadKey) },
+        payload: { ...payloads.get(personalizedPayloadKey) },
         status: "pending",
         attempts: 0,
       });
@@ -485,6 +543,8 @@ export function validNotificationSnapshot(snapshot) {
   return isPlainObject(snapshot) && timestampForOrdering(snapshot.scraped_at) !== null &&
     Array.isArray(snapshot.deals) && snapshot.deals.every((deal) => isPlainObject(deal) &&
       CONSUMED_NOTIFICATION_TEXT_FIELDS.every((field) => deal[field] === null || typeof deal[field] !== "object") &&
+      ["recent_velocity", "lifetime_velocity"].every((field) => deal[field] === undefined || deal[field] === null ||
+        typeof deal[field] === "number" && Number.isFinite(deal[field])) &&
       (typeof deal.velocity_label !== "string" || isJsonbCompatibleText(deal.velocity_label)));
 }
 
@@ -506,11 +566,10 @@ export async function processNotificationSnapshot(snapshot, dependencies) {
       return !priorTime || snapshotTime && (snapshotTime.milliseconds > priorTime.milliseconds ||
         snapshotTime.milliseconds === priorTime.milliseconds && snapshotTime.remainder > priorTime.remainder);
     });
-    const transitions = freshDeals.filter((deal) =>
-      enteredHigherHeat(priorByThread.get(String(deal.thread_id))?.velocity_label, String(deal.velocity_label || ""))
-    );
-    const subscriptions = transitions.length ? await dependencies.loadActiveSubscriptions() : [];
-    const deliveries = deliveriesForTransitions(transitions, subscriptions);
+    // Numeric thresholds belong to each installation, so even an unchanged
+    // published label can cross a recipient's chosen heat boundary.
+    const subscriptions = freshDeals.length ? await dependencies.loadActiveSubscriptions() : [];
+    const deliveries = deliveriesForTransitions(freshDeals, subscriptions, priorByThread);
 
     if (deliveries.length) {
       await dependencies.enqueueDeliveries(deliveries);

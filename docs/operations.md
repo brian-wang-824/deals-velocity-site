@@ -149,6 +149,9 @@ Use this order for a new environment or a coordinated full-stack update:
 9. Resume the external scheduler and observe at least one complete cadence.
 
 For a narrower change, deploy consumers and validators before any producer or browser that depends on the new contract.
+For configurable velocity tiers, apply `202611290001_velocity_thresholds.sql`, deploy the updated notification function, then deploy the browser and raised-default producer.
+The numeric subscription preferences and retained prior velocity must exist before notification processing or settings synchronization uses them.
+Existing label-only history seeds custom comparisons on the first numeric observation, and previously queued notifications keep their original payloads.
 Migrations and Edge Functions should remain backward-compatible across the rollout window.
 Do not deploy a frontend that emits or expects a contract the active Edge Functions cannot accept or serve.
 When tightening URL or calendar validation, an existing malformed snapshot may no longer load in the updated browser.

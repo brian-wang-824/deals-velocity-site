@@ -59,17 +59,17 @@ def _velocity_label(recent: Optional[float], lifetime: Optional[float]) -> Optio
     velocity = recent if recent is not None else lifetime
     if velocity is None:
         return None
-    if velocity >= 36:
+    if velocity >= 42:
         return "inferno"
-    if velocity >= 30:
+    if velocity >= 36:
         return "on fire"
-    if velocity >= 24:
+    if velocity >= 30:
         return "blazing"
-    if velocity >= 18:
+    if velocity >= 24:
         return "surging"
-    if velocity >= 12:
+    if velocity >= 18:
         return "hot"
-    if velocity >= 6:
+    if velocity >= 12:
         return "warming"
     return None
 

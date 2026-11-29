@@ -4,6 +4,7 @@ import {
   acceptedDeliveryValues,
   assertDeliveryStatusPersisted,
   classifyPushError,
+  DEFAULT_VELOCITY_THRESHOLDS,
   DELIVERY_STATUS,
   MAX_PUSH_PAYLOAD_BYTES,
   MAX_PROCESS_REQUEST_BYTES,
@@ -15,6 +16,8 @@ import {
   validNotificationSnapshot,
   validPushSubscription,
   validateRemoteRadarEnvelope,
+  validateVelocityThresholds,
+  velocityObservation,
 } from "./logic.mjs";
 
 const cors = {
@@ -91,6 +94,15 @@ async function subscribe(req: Request, body: any) {
     return response({ error: "Invalid installation credentials.", code: "invalid_installation_credentials" }, 400);
   }
   const selected = thresholds(body.thresholds);
+  const velocityWasProvided = Object.prototype.hasOwnProperty.call(body, "velocityThresholds");
+  let requestedVelocityThresholds: any = null;
+  if (velocityWasProvided) {
+    try {
+      requestedVelocityThresholds = validateVelocityThresholds(body.velocityThresholds);
+    } catch (_error) {
+      return response({ error: "Invalid velocity thresholds.", code: "invalid_velocity_thresholds" }, 400);
+    }
+  }
   const radarWasProvided = Object.prototype.hasOwnProperty.call(body, "radarRules");
   let requestedRadarRules: any = null;
   if (radarWasProvided) {
@@ -125,6 +137,7 @@ async function subscribe(req: Request, body: any) {
   const radarRules = radarWasProvided
     ? requestedRadarRules
     : existing?.radar_rules || { version: 1, rules: [] };
+  const velocityThresholds = velocityWasProvided ? requestedVelocityThresholds : existing?.velocity_thresholds || null;
   if (!selected.length && !radarRules.rules.length) {
     return response({ error: "Select at least one threshold or Keep Tabs rule." }, 400);
   }
@@ -144,6 +157,7 @@ async function subscribe(req: Request, body: any) {
     expiration_time: subscription.expirationTime,
     thresholds: selected,
     radar_rules: radarRules,
+    velocity_thresholds: velocityThresholds,
     enabled: true,
     user_agent: req.headers.get("user-agent"),
     updated_at: new Date().toISOString(),
@@ -163,9 +177,13 @@ async function subscribe(req: Request, body: any) {
     if (error.code === "23514" && String(error.message || "").includes("valid_radar_rules")) {
       return response({ error: "Invalid Keep Tabs rules.", code: "invalid_radar_rules" }, 400);
     }
+    if (error.code === "23514" && String(error.message || "").includes("valid_velocity_thresholds")) {
+      return response({ error: "Invalid velocity thresholds.", code: "invalid_velocity_thresholds" }, 400);
+    }
     return response({ error: "Could not save subscription." }, 500);
   }
-  return response({ installationId, managementSecret: newSecret });
+  return response({ installationId, managementSecret: newSecret,
+    velocityThresholds: velocityThresholds || DEFAULT_VELOCITY_THRESHOLDS });
 }
 
 async function disable(body: any) {
@@ -276,7 +294,8 @@ async function loadHeatState(threadIds: string[]) {
   let afterThreadId: string | null = null;
   while (true) {
     let query = supabase.from("deal_heat_state")
-      .select("thread_id,velocity_label,observed_at").filter("thread_id", "in", threadFilter).order("thread_id").limit(500);
+      .select("thread_id,velocity_label,observed_at,effective_velocity,has_velocity_metrics")
+      .filter("thread_id", "in", threadFilter).order("thread_id").limit(500);
     if (afterThreadId !== null) query = query.gt("thread_id", afterThreadId);
     const { data, error } = await query;
     if (error) throw error;
@@ -291,7 +310,7 @@ async function loadActiveSubscriptions() {
   let afterId: string | null = null;
   while (true) {
     let query = supabase.from("push_subscriptions")
-      .select("id,thresholds,radar_rules").eq("enabled", true).order("id").limit(500);
+      .select("id,thresholds,radar_rules,velocity_thresholds").eq("enabled", true).order("id").limit(500);
     if (afterId !== null) query = query.gt("id", afterId);
     const { data, error } = await query;
     if (error) throw error;
@@ -317,6 +336,7 @@ async function advanceHeatState(deals: any[], scrapedAt: string) {
     deals.map((deal) => ({
       thread_id: String(deal.thread_id),
       velocity_label: String(deal.velocity_label || ""),
+      ...velocityObservation(deal),
       observed_at: scrapedAt,
       updated_at: now,
     })),

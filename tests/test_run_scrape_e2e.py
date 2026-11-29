@@ -843,7 +843,7 @@ class TestRunScrapeEndToEnd(unittest.IsolatedAsyncioTestCase):
         deal = captured["snapshot"]["deals"][0]
         self.assertEqual(deal["vote_delta"], 2)
         self.assertEqual(deal["recent_velocity"], 12.0)
-        self.assertEqual(deal["velocity_label"], "hot")
+        self.assertEqual(deal["velocity_label"], "warming")
         self.assertEqual(deal["momentum_story"]["sparkline_votes"][-1], 10)
         self.assertEqual(len(deal["momentum_story"]["sparkline_votes"]), 16)
         self.assertEqual(len(captured["state"]["snapshots"]), 2)

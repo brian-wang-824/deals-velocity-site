@@ -88,7 +88,7 @@ function publishedDeal(overrides = {}) {
     thread_id: "valid", title: "Café \u{1f6d2} USB Cable", url: "https://slickdeals.net/f/1", store: "店",
     price: "$10", original_price: null, discount_percentage: null, votes: 10, comments: 0, views: 0,
     posted_label: null, posted_time: "2026-07-18T13:00:00Z", posted_time_source: "card", found_by: null, is_new: false,
-    image_url: null, recent_velocity: 12, lifetime_velocity: 12, vote_delta: 6, velocity_label: "hot",
+    image_url: null, recent_velocity: 18, lifetime_velocity: 18, vote_delta: 6, velocity_label: "hot",
     momentum_story: { sparkline_votes: Array(15).fill(null).concat(10) }, ...overrides,
   };
 }
@@ -386,7 +386,8 @@ test("native encryption-key admission preserves browser keys, padding and authen
       subscription: { endpoint, expirationTime: null, keys: { ...keys, p256dh: encodedKey } }, thresholds: ["inferno"],
     });
     assert.equal(result.status, 200);
-    assert.deepEqual(await result.json(), { installationId: "installation-1", managementSecret: null });
+    assert.deepEqual(await result.json(), { installationId: "installation-1", managementSecret: null,
+      velocityThresholds: logic.DEFAULT_VELOCITY_THRESHOLDS });
     assert.equal(record.p256dh, encodedKey, "native public keys retain their serialized spelling");
     assert.equal(record.management_secret_hash, hash("secret"));
     assert.equal(app.tables.push_subscriptions.length, 1);
@@ -503,7 +504,7 @@ test("notification processing accepts Edge-validated Unicode publication fields 
     price: "$10", original_price: null, discount_percentage: null, votes: 10, comments: 0, views: 0,
     posted_label: null, posted_time: stamp, posted_time_source: "card", found_by: null, is_new: false,
     image_url: "https://images.example.test/preview?token=" + "x".repeat(5000),
-    recent_velocity: 12, lifetime_velocity: 12, vote_delta: 6, velocity_label: "hot",
+    recent_velocity: 18, lifetime_velocity: 18, vote_delta: 6, velocity_label: "hot",
     momentum_story: { sparkline_votes: Array(15).fill(null).concat(10) },
   };
   const snapshot = { scraped_at: stamp, count: 1, deals: [deal] };
@@ -992,4 +993,73 @@ test("BUG-011 a later heat-page failure cannot enqueue notifications or advance 
   })).status, 500);
   assert.equal(app.tables.notification_deliveries.length, 0);
   assert.deepEqual(app.tables.deal_heat_state, before);
+});
+
+test("numeric velocity settings validate before queries and preserve existing preferences when omitted", async () => {
+  const custom = { warming: 8, hot: 16, surging: 24, blazing: 32, "on fire": 40, inferno: 48 };
+  const request = {
+    installationId: "installation-1", managementSecret: "secret", thresholds: ["hot"],
+    subscription: { endpoint, keys },
+  };
+  for (const invalid of [null, {}, [], { ...custom, hot: 8 }, { ...custom, hot: "16" },
+    { ...custom, warming: 0 }, { ...custom, inferno: 9007199254740992 }, { ...custom, extra: 1 }]) {
+    const app = harness({ subscriptions: [installation()] });
+    const result = await app.call("subscribe", { ...request, velocityThresholds: invalid });
+    assert.equal(result.status, 400);
+    assert.equal((await result.json()).code, "invalid_velocity_thresholds");
+    assert.equal(app.queries.length, 0, "invalid settings cannot read or change an installation");
+  }
+  const app = harness({ subscriptions: [installation({ velocity_thresholds: custom })] });
+  let result = await app.call("subscribe", request);
+  assert.equal(result.status, 200);
+  assert.deepEqual((await result.json()).velocityThresholds, custom);
+  assert.deepEqual(app.tables.push_subscriptions[0].velocity_thresholds, custom);
+  result = await app.call("subscribe", { ...request, velocityThresholds: logic.DEFAULT_VELOCITY_THRESHOLDS });
+  assert.equal(result.status, 200);
+  assert.deepEqual((await result.json()).velocityThresholds, logic.DEFAULT_VELOCITY_THRESHOLDS);
+  assert.deepEqual(app.tables.push_subscriptions[0].velocity_thresholds, logic.DEFAULT_VELOCITY_THRESHOLDS);
+  const fresh = harness();
+  result = await fresh.call("subscribe", { thresholds: ["hot"], subscription: { endpoint, keys } });
+  assert.equal(result.status, 200);
+  assert.equal(fresh.tables.push_subscriptions[0].velocity_thresholds, null);
+  assert.deepEqual((await result.json()).velocityThresholds, logic.DEFAULT_VELOCITY_THRESHOLDS);
+});
+
+test("actual notification handler persists numeric history and queues custom crossings without a published-label transition", async () => {
+  const custom = { warming: 8, hot: 16, surging: 24, blazing: 32, "on fire": 40, inferno: 48 };
+  const app = harness({ subscriptions: [installation({ velocity_thresholds: custom })] });
+  const first = validatedPublishedSnapshot([publishedDeal({ recent_velocity: 15, lifetime_velocity: 15,
+    velocity_label: "warming" })]);
+  let result = await app.call("process", first);
+  assert.equal(result.status, 200);
+  assert.equal(app.tables.notification_deliveries.length, 0);
+  assert.equal(app.tables.deal_heat_state[0].effective_velocity, 15);
+  assert.equal(app.tables.deal_heat_state[0].has_velocity_metrics, true);
+  const second = { ...first, scraped_at: "2026-07-18T13:10:00Z", deals: [
+    { ...first.deals[0], recent_velocity: 16, lifetime_velocity: 16 },
+  ] };
+  result = await app.call("process", second);
+  assert.deepEqual(await result.json(), { ok: true, queued: 1, sent: 0, failed: 0 });
+  assert.equal(app.tables.notification_deliveries.length, 1);
+  assert.equal(app.tables.notification_deliveries[0].velocity_label, "hot");
+  assert.equal(app.tables.notification_deliveries[0].payload.title, "HOT: " + first.deals[0].title);
+  assert.equal(app.tables.deal_heat_state[0].effective_velocity, 16);
+  assert.equal((await app.call("process", second)).status, 200);
+  assert.equal(app.tables.notification_deliveries.length, 1, "equal observations preserve once-per-tier delivery");
+  const stale = { ...first, deals: [{ ...first.deals[0], recent_velocity: 48 }] };
+  assert.equal((await app.call("process", stale)).status, 200);
+  assert.equal(app.tables.deal_heat_state[0].effective_velocity, 16);
+});
+
+test("notification snapshots reject malformed numeric metrics before database access", async () => {
+  for (const field of ["recent_velocity", "lifetime_velocity"]) {
+    for (const invalid of ["18", true, {}, []]) {
+      const app = harness({ subscriptions: [installation()] });
+      const result = await app.call("process", { scraped_at: "2026-11-29T12:00:00Z", deals: [
+        publishedDeal({ [field]: invalid }),
+      ] });
+      assert.equal(result.status, 400);
+      assert.equal(app.queries.length, 0);
+    }
+  }
 });

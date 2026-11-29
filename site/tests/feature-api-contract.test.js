@@ -310,6 +310,8 @@ async function testSnapshotApiContract() {
   assert.ok(Object.isFrozen(descriptor.deals[0].feature_fixture));
   assert.ok(Object.isFrozen(descriptor.deals[0].feature_fixture.labels));
   assert.ok(Object.isFrozen(descriptor.deals[0].feature_fixture.nested));
+  assert.ok(Object.isFrozen(descriptor.heatThresholds));
+  assert.deepStrictEqual(Array.from(descriptor.heatThresholds), [12, 18, 24, 30, 36, 42]);
   assert.notStrictEqual(descriptor.deals, initialSnapshot.deals);
   assert.notStrictEqual(descriptor.deals[0], initialDeal);
   assert.notStrictEqual(descriptor.deals[0].feature_fixture, initialDeal.feature_fixture);

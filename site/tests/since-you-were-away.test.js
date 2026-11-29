@@ -39,6 +39,25 @@ function snapshot(version, scrapedAt, deals) {
   return { version, scrapedAt, deals };
 }
 
+function testThresholdEditsReseedHeatComparisonAcrossTabsAndReloads() {
+  const defaults = [12, 18, 24, 30, 36, 42];
+  const custom = [3, 6, 9, 12, 15, 18];
+  const prior = compactSnapshot({ ...snapshot(VERSION_A, BASELINE_TIME, [deal("same", 20, "hot")]), heatThresholds: defaults }, NOW_MS - HOUR_MS);
+  const edited = compactSnapshot({ ...snapshot(VERSION_A, BASELINE_TIME, [deal("same", 20, "inferno")]), heatThresholds: custom }, NOW_MS);
+  assert.strictEqual(decideBaselineMutation(prior, edited, NOW_MS).kind, "reseed-heat-settings",
+    "a threshold edit is not evidence that a deal heated up");
+  assert.deepStrictEqual(validateBaselineRecord(edited).heatThresholds, custom);
+  const newer = { ...edited, publication: VERSION_B, scrapedAt: CURRENT_TIME };
+  assert.strictEqual(decideBaselineMutation(prior, newer, NOW_MS).kind, "reseed-heat-settings",
+    "hidden tabs and older saved baselines cannot compare heat under different thresholds");
+  assert.strictEqual(decideBaselineMutation(edited, { ...newer, heatThresholds: defaults }, NOW_MS).kind, "reseed-heat-settings");
+  assert.strictEqual(decideBaselineMutation(edited, newer, NOW_MS).kind, "advance");
+  const legacy = compactSnapshot(snapshot(VERSION_A, BASELINE_TIME, [deal("same", 20, "hot")]), NOW_MS - HOUR_MS);
+  assert.strictEqual(decideBaselineMutation(legacy, edited, NOW_MS).kind, "reseed-heat-settings");
+}
+
+testThresholdEditsReseedHeatComparisonAcrossTabsAndReloads();
+
 function testPureComparisonContract() {
   const baseline = compactSnapshot(
     snapshot(VERSION_A, BASELINE_TIME, [
@@ -692,6 +711,84 @@ async function testControllerVisibilityViewsAndDismissal() {
   assert.strictEqual(section.hidden, true);
   assert.strictEqual(controller.getBriefing(), null);
   assert.strictEqual(app.clearCalls.at(-1), "since-away", "dismissal clears the feature-owned grid view first");
+}
+
+async function testHiddenThresholdEditReseedsWithoutPhantomCooling() {
+  const defaults = [7, 13, 19, 25, 31, 37];
+  const custom = [10, 20, 30, 40, 50, 60];
+  const observedDeal = { ...deal("same", 20, "hot"), recent_velocity: 18, lifetime_velocity: 18 };
+  const initial = {
+    ...snapshot(VERSION_A, BASELINE_TIME, [observedDeal]),
+    heatThresholds: defaults,
+  };
+  const storage = createMemoryStorage(compactSnapshot(initial, NOW_MS - HOUR_MS));
+  const app = createFakeApp(initial);
+  const documentObject = new FakeDocument("visible");
+  const controller = createSinceAwayController({ app, document: documentObject, storage, now: () => NOW_MS });
+  await controller.whenIdle();
+
+  documentObject.setVisibility("hidden");
+  await controller.whenIdle();
+  const acknowledgedBeforeHiddenEdit = storage.calls.length;
+  app.emitSnapshot({
+    ...snapshot(VERSION_B, CURRENT_TIME, [{ ...observedDeal, velocity_label: "warming" }]),
+    heatThresholds: custom,
+  });
+  assert.strictEqual(storage.calls.length, acknowledgedBeforeHiddenEdit,
+    "a threshold edit received while hidden still waits for visible acknowledgement");
+  documentObject.setVisibility("visible");
+  await controller.whenIdle();
+
+  assert.strictEqual(controller.getBriefing(), null,
+    "unchanged votes and velocity under new thresholds do not create a cooled briefing");
+  assert.strictEqual(controller.view.element.hidden, true);
+  assert.strictEqual(findByAttribute(controller.view.element, "data-category", "cooled"), null);
+  assert.deepStrictEqual(storage.getRecord().heatThresholds, custom);
+  assert.deepStrictEqual(storage.getRecord().deals, [["same", 20, "warming"]]);
+  assert.strictEqual(storage.getRecord().publication, VERSION_B,
+    "the latest publication is silently reseeded under its new threshold fingerprint");
+  assert.strictEqual(controller.isDisabled(), false);
+  controller.disable();
+}
+
+async function testVisibleSameVersionThresholdEditClearsPriorBriefing() {
+  const defaults = [7, 13, 19, 25, 31, 37];
+  const custom = [10, 20, 30, 40, 50, 60];
+  const prior = {
+    ...snapshot(VERSION_A, BASELINE_TIME, [deal("same", 18, "warming")]),
+    heatThresholds: defaults,
+  };
+  const observedDeal = { ...deal("same", 20, "hot"), recent_velocity: 18, lifetime_velocity: 18 };
+  const initial = { ...snapshot(VERSION_B, CURRENT_TIME, [observedDeal]), heatThresholds: defaults };
+  const storage = createMemoryStorage(compactSnapshot(prior, NOW_MS - HOUR_MS));
+  const app = createFakeApp(initial);
+  const controller = createSinceAwayController({
+    app, document: new FakeDocument("visible"), storage, now: () => NOW_MS,
+  });
+  await controller.whenIdle();
+  assert.deepStrictEqual(controller.getBriefing().heatedIds, ["same"]);
+  findByAttribute(controller.view.element, "data-category", "heated").emit("click");
+  assert.strictEqual(controller.getActiveCategory(), "heated");
+
+  app.emitSnapshot({
+    ...initial,
+    deals: [{ ...observedDeal, velocity_label: "warming" }],
+    heatThresholds: custom,
+  });
+  await controller.whenIdle();
+
+  assert.strictEqual(controller.getBriefing(), null,
+    "a visible threshold edit clears a briefing calculated under the previous settings");
+  assert.strictEqual(controller.view.element.hidden, true);
+  assert.strictEqual(controller.getActiveCategory(), null);
+  assert.strictEqual(app.clearCalls.at(-1), "since-away",
+    "a stale heat category cannot keep filtering deals after the thresholds change");
+  assert.deepStrictEqual(storage.getRecord().heatThresholds, custom);
+  assert.deepStrictEqual(storage.getRecord().deals, [["same", 20, "warming"]]);
+  assert.strictEqual(storage.getRecord().publication, VERSION_B,
+    "settings may replace the baseline without changing the accepted publication version");
+  assert.strictEqual(controller.isDisabled(), false);
+  controller.disable();
 }
 
 async function testBriefingFocusSurvivesHiddenAndReplacedControls() {
@@ -1523,6 +1620,8 @@ async function main() {
   testExactSerializedByteBoundary();
   testTruthfulSummaryCopy();
   await testControllerVisibilityViewsAndDismissal();
+  await testHiddenThresholdEditReseedsWithoutPhantomCooling();
+  await testVisibleSameVersionThresholdEditClearsPriorBriefing();
   await testBriefingFocusSurvivesHiddenAndReplacedControls();
   await testExtremeGainDisplayStaysExact();
   await testHiddenFirstUseAndFailureIsolation();

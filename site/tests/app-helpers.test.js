@@ -223,8 +223,9 @@ assert.ok(workerSource.includes('payload.title || "Order Up!"'));
 
 const htmlSource = fs.readFileSync(path.join(__dirname, "../src/index.html"), "utf8");
 assert.match(htmlSource, />\s*Deal Bell\s*</);
-assert.ok(htmlSource.includes("Ticket notifications"));
-assert.ok(htmlSource.includes("Choose when the bell rings"));
+assert.ok(htmlSource.includes('id="notification-title">Settings'));
+assert.ok(htmlSource.includes("Velocity thresholds"));
+assert.ok(htmlSource.includes("per 10 minutes"));
 assert.ok(htmlSource.includes("Get one notification when a deal first reaches any heat level you select."));
 assert.equal(htmlSource.includes(">Alerts<"), false);
 assert.equal(htmlSource.includes("Ticket alerts"), false);

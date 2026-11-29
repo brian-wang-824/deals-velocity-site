@@ -95,7 +95,8 @@ When native dialog methods are unavailable, settings dialogs contain focus, bloc
 | `clearVisibleThreadIds(ownerId)` | Clears the external filter only when called by its active owner. |
 | `subscribeViewOwner(listener)` | Immediately reports the current owner and reports later ownership changes. |
 
-Each descriptor contains the publication `version`, `scrapedAt`, and a defensive deeply frozen clone of the validated deal array.
+Each descriptor contains the publication `version`, `scrapedAt`, a defensive deeply frozen clone of the validated deal array with personalized heat labels, and a frozen six-number `heatThresholds` array in ascending tier order, expressed in votes/hour.
+Saving heat settings emits a replacement descriptor for the same publication version; unchanged publication polls still emit nothing.
 Listener failures are isolated from core rendering and other listeners.
 An owner ID must match `^[a-z][a-z0-9-]{0,39}$`.
 An external view accepts at most 1,000 unique nonempty thread IDs of at most 128 Unicode code points.
@@ -113,6 +114,18 @@ Each feature loads only its own stylesheet and must remain harmless when its req
 Momentum and Since You Were Away add no data request after their bounded same-origin assets load, while Keep Tabs uses only the existing notification endpoint when push synchronization is requested.
 
 ## Durable feature contracts
+
+### Velocity settings
+
+Recent velocity is the change in votes divided by elapsed hours since the previous actual observation, with a one-minute elapsed-time floor and two-decimal rounding.
+Heat uses that rate, falls back to lifetime velocity only when recent velocity is absent, and remains unknown without either rate.
+The default minimum rates for Warming, Hot, Surging, Blazing, On Fire, and Inferno are 12, 18, 24, 30, 36, and 42 votes/hour, equivalent to 2, 3, 4, 5, 6, and 7 votes per ten minutes.
+Settings displays votes per ten minutes and converts decimal inputs to hourly values without raising exact boundaries through multiplication rounding.
+One schema-version-1 envelope under `deal-velocity-thresholds-v1` stores six strictly increasing, positive, finite hourly thresholds no greater than JavaScript's safe integer limit.
+Malformed or unavailable preferences use defaults without stopping deal loading; failed saves leave the current settings intact.
+Saving or receiving a cross-tab storage update reclassifies existing deals without changing numeric rates, publication identity, or server order.
+The frozen `window.DealsVelocityThresholds` adapter exposes `get()` and isolated, immediate `subscribe(listener)` updates for notification synchronization.
+Settings remains available without Web Push support, and preferences are local to this browser rather than shared across devices.
 
 ### Momentum Story
 
@@ -146,6 +159,7 @@ Targeted delivery payloads contain generic source and match-count metadata rathe
 
 The feature stores one schema-version-1 compact baseline in IndexedDB database `deals-velocity-since-away-v1`, store `baselines`, key `current`.
 The baseline contains at most 1,000 unique IDs, limits each ID to 128 Unicode code points, and is capped at 256 KiB.
+New baselines also retain the six-number heat settings fingerprint; a mismatch, including a legacy baseline without that fingerprint, silently reseeds the baseline and clears any old briefing instead of comparing labels produced by different settings.
 Baseline timestamps use the publication's valid UTC calendar range; invalid stored records are silently reseeded from the current snapshot.
 First use seeds silently, visible polling advances the acknowledgement without a briefing, and hidden polling does not acknowledge unseen data.
 Leaving visibility refreshes the last displayed snapshot at the captured departure time, including unchanged publications.
@@ -160,6 +174,13 @@ Briefing updates preserve focus on surviving controls; clearing its view moves f
 ### Notifications
 
 Notification installations are anonymous per-device records with a private management secret stored in the browser.
+Each installation may store private `velocity_thresholds`; `null` uses current defaults, and an omitted `velocityThresholds` enrollment field preserves existing preferences for older clients.
+The one shared additive migration adds these fields for every installation; individual Settings saves are ordinary data updates and never run a migration.
+The browser synchronizes saved values under the existing notification lock, retains the exact acknowledged request values, and reports pending changes while offline or after a failure.
+Changing thresholds never enrolls a disabled installation or requests permission by itself.
+Heat history retains the prior effective numeric rate and a metrics-presence flag, so the worker classifies both observations using each recipient's current thresholds before matching broad or Keep Tabs selections.
+Crossings within an unchanged published heat label can notify, while settings changes alone and cooling do not.
+Legacy history without numeric rates seeds the next custom comparison silently, and the outbox still permits at most one delivery per installation, deal, and tier.
 Cached and returned installation credentials must be nonempty strings; malformed cached credentials remain untouched and await explicit enrollment recovery.
 Disable cleanup skips persisted entries without a usable nonempty string credential pair and retains valid failed remote requests for retry.
 Failures from an available local unsubscribe remain pending as well; when Web Push APIs or a local subscription are unavailable, successful remote cleanup can complete independently.

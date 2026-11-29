@@ -131,9 +131,23 @@
     return typeof value === "string" && value.length > 0 && unicodeLength(value) <= BASELINE_MAX_ID_CODE_POINTS;
   }
 
+  function validHeatThresholds(value) {
+    if (!Array.isArray(value) || value.length !== HEAT_LABELS.length) return false;
+    var previous = 0;
+    return value.every(function (threshold) {
+      var valid = typeof threshold === "number" && Number.isFinite(threshold) &&
+        threshold > previous && threshold <= Number.MAX_SAFE_INTEGER;
+      previous = threshold;
+      return valid;
+    });
+  }
+
   function validateBaselineRecord(value) {
     if (!isPlainObject(value)) return null;
-    if (!hasExactKeys(value, ["schema", "publication", "scrapedAt", "acknowledgedAt", "deals"])) return null;
+    var keys = ["schema", "publication", "scrapedAt", "acknowledgedAt", "deals"];
+    var hasHeatThresholds = Object.prototype.hasOwnProperty.call(value, "heatThresholds");
+    if (hasHeatThresholds) keys.push("heatThresholds");
+    if (!hasExactKeys(value, keys) || hasHeatThresholds && !validHeatThresholds(value.heatThresholds)) return null;
     if (value.schema !== BASELINE_SCHEMA) return null;
     if (typeof value.publication !== "string" || !VERSION_PATTERN.test(value.publication)) return null;
     if (!isValidUtcTimestamp(value.scrapedAt) || !isValidUtcTimestamp(value.acknowledgedAt)) return null;
@@ -154,13 +168,15 @@
       normalizedDeals.push([threadId, votes, heat]);
     }
 
-    return {
+    var normalized = {
       schema: BASELINE_SCHEMA,
       publication: value.publication,
       scrapedAt: value.scrapedAt,
       acknowledgedAt: value.acknowledgedAt,
       deals: normalizedDeals,
     };
+    if (hasHeatThresholds) normalized.heatThresholds = value.heatThresholds.slice();
+    return normalized;
   }
 
   function compactSnapshot(snapshot, acknowledgedAtMs) {
@@ -197,6 +213,10 @@
       acknowledgedAt: acknowledgedAt,
       deals: deals,
     };
+    if (Object.prototype.hasOwnProperty.call(snapshot, "heatThresholds")) {
+      if (!validHeatThresholds(snapshot.heatThresholds)) throw new TypeError("The Since Away heat settings are invalid.");
+      record.heatThresholds = snapshot.heatThresholds.slice();
+    }
     if (serializedSize(record) > BASELINE_MAX_BYTES) {
       throw new RangeError("The Since Away baseline exceeds the byte limit.");
     }
@@ -217,12 +237,18 @@
       if (incoming.publication !== prior.publication) {
         return { kind: "equal-time-conflict", write: false, prior: null };
       }
+      if (JSON.stringify(incoming.heatThresholds) !== JSON.stringify(prior.heatThresholds)) {
+        return { kind: "reseed-heat-settings", write: true, prior: null };
+      }
       var acknowledgementAdvanced = utcComparisonKey(incoming.acknowledgedAt) >
         utcComparisonKey(prior.acknowledgedAt);
       return { kind: "same-version", write: acknowledgementAdvanced, prior: null };
     }
     if (incoming.publication === prior.publication) {
       return { kind: "same-version-conflict", write: false, prior: null };
+    }
+    if (JSON.stringify(incoming.heatThresholds) !== JSON.stringify(prior.heatThresholds)) {
+      return { kind: "reseed-heat-settings", write: true, prior: null };
     }
 
     var baselineAgeNanoseconds = utcEpochNanoseconds(incoming.acknowledgedAt) -
@@ -732,7 +758,12 @@
       view.render(currentBriefing, activeCategory);
     }
     function handleAcknowledgement(outcome, snapshot, mode) {
-      if (disabled || mode === "poll" || !outcome) return;
+      if (disabled || !outcome) return;
+      if (outcome.kind === "reseed-heat-settings") {
+        replaceBriefing(null);
+        return;
+      }
+      if (mode === "poll") return;
       if (outcome.kind === "advance") {
         replaceBriefing(compareSnapshots(outcome.prior, snapshot));
         return;

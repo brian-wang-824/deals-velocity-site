@@ -30,6 +30,7 @@ Use issues or an explicitly approved work package for transient status; do not c
 ## Coupled contracts
 
 - Compact state and publication bounds are mirrored across `scripts/run_scrape.py`, `scraper/momentum.py`, and `supabase/functions/deal-data/logic.mjs`.
+- Velocity defaults and classification must agree across `scraper/velocity.py`, browser settings, and notification logic; Settings displays votes per ten minutes while persisted and API thresholds use votes/hour.
 - A publication-shape change must update the producer, Edge validator, browser normalizer, compatibility behavior, and their tests as one unit.
 - `momentum_story.sparkline_votes` spans `scraper/momentum.py`, `scraper/velocity.py`, `supabase/functions/deal-data/logic.mjs`, and `site/public/features/momentum-story.js`.
 - Keep Tabs matching and validation deliberately exist in browser and trusted server runtimes, with parity protected by `site/tests/fixtures/deal-radar-parity.json` and the focused Radar tests.

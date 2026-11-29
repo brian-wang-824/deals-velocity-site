@@ -895,6 +895,7 @@ function browserElement(id, initialValue, focusState) {
     setAttribute: (name, value) => {
       element.attributes[name] = value;
     },
+    removeAttribute: (name) => { delete element.attributes[name]; },
     contains: (candidate) => (
       candidate === element ||
       element.buttons.includes(candidate) ||
@@ -1083,6 +1084,7 @@ function browserDeal(index, postedAt, velocityLabel, voteDelta) {
     votes: 100 - index,
     vote_delta: voteDelta,
     velocity_label: velocityLabel,
+    recent_velocity: ({ warming: 12, hot: 18, surging: 24, blazing: 30, "on fire": 36, inferno: 42 })[velocityLabel] || 0,
   });
 }
 
@@ -1100,6 +1102,7 @@ function createBrowserApp(browserResponses, options = {}) {
     "last-updated": browserElement("last-updated", "", focusState),
     "next-refresh": browserElement("next-refresh", "", focusState),
     "refresh-status": browserElement("refresh-status", "", focusState),
+    ...Object.fromEntries(["velocity-warming", "velocity-hot", "velocity-surging", "velocity-blazing", "velocity-on-fire", "velocity-inferno", "velocity-save", "velocity-reset", "velocity-status", "notification-settings-button"].map((id) => [id, browserElement(id, "", focusState)])),
   };
   const intervalTimers = [];
   const document = {
@@ -1146,13 +1149,69 @@ function createBrowserApp(browserResponses, options = {}) {
     clearTimeout: requestTimers ? requestTimers.clearTimeout : clearTimeout,
     window: {
       DATA_CONFIG: config,
+      localStorage: options.storage || { getItem: () => null, setItem() {} },
+      addEventListener(event, callback) { this[event] = callback; },
       matchMedia: () => ({ matches: true }),
       scrollTo: () => {},
     },
   };
 
   vm.runInNewContext(source, context, { filename: "app.js" });
-  return { document, elements, intervalTimers, requests };
+  return { document, elements, intervalTimers, requests, window: context.window };
+}
+
+async function testVelocitySettingsSaveReloadValidationAndCrossTab() {
+  const scrapedAt = new Date().toISOString();
+  const deal = browserDeal(1, scrapedAt, "hot", 3);
+  const responses = () => [
+    jsonResponse(publication(VERSION_ONE, snapshotPath(VERSION_ONE), scrapedAt, 1)),
+    jsonResponse({ scraped_at: scrapedAt, count: 1, deals: [{ ...deal, velocity_label: "inferno" }] }),
+  ];
+  const stored = new Map();
+  const storage = { getItem: key => stored.get(key) || null, setItem: (key, value) => stored.set(key, value) };
+  const app = createBrowserApp(responses(), { storage });
+  await flush();
+  assert.match(app.elements["deals-list"].innerHTML, />HOT</, "rate overrides stale published heat");
+  assert.equal(app.elements["velocity-warming"].value, "2", "settings use votes per 10 minutes");
+  const fields = ["warming", "hot", "surging", "blazing", "on-fire", "inferno"];
+  fields.forEach((tier, index) => { app.elements[`velocity-${tier}`].value = String((index + 1) / 2); });
+  const snapshots = [];
+  app.window.DealsVelocityApp.subscribeSnapshots(value => snapshots.push(value));
+  app.elements["velocity-save"].emit("click");
+  assert.match(app.elements["deals-list"].innerHTML, /INFERNO/);
+  assert.equal(snapshots.length, 2, "features receive personalized heat immediately without a fetch");
+  assert.equal(snapshots[1].version, snapshots[0].version, "a settings change retains publication identity");
+  assert.equal(snapshots[1].deals[0].velocity_label, "inferno");
+  assert.equal(snapshots[1].deals[0].recent_velocity, 18, "numeric velocity remains calculated from observations");
+  assert.equal(app.window.DealsVelocityThresholds.get().inferno, 18, "internal settings remain per hour");
+  assert.equal(app.requests.calls.length, 2, "changing thresholds needs no deal download");
+  const before = stored.get("deal-velocity-thresholds-v1");
+  app.elements["velocity-hot"].value = "0.5";
+  app.elements["velocity-save"].emit("click");
+  assert.equal(stored.get("deal-velocity-thresholds-v1"), before);
+  assert.equal(app.document.activeElement, app.elements["velocity-hot"]);
+  assert.match(app.elements["velocity-status"].textContent, /positive.*increase/);
+  const reload = createBrowserApp(responses(), { storage });
+  await flush();
+  assert.match(reload.elements["deals-list"].innerHTML, /INFERNO/);
+  assert.equal(reload.elements["velocity-hot"].value, "1");
+  reload.elements["velocity-reset"].emit("click");
+  assert.match(reload.elements["deals-list"].innerHTML, />HOT</);
+  app.window.storage({ key: "deal-velocity-thresholds-v1" });
+  assert.match(app.elements["deals-list"].innerHTML, />HOT</);
+  assert.equal(app.elements["velocity-inferno"].value, "7");
+  storage.setItem("deal-velocity-thresholds-v1", "malformed");
+  const corrupt = createBrowserApp(responses(), { storage });
+  await flush();
+  assert.match(corrupt.elements["deals-list"].innerHTML, />HOT</, "corrupt optional settings cannot stop deals");
+  const blocked = createBrowserApp(responses(), { storage: {
+    getItem() { throw new Error("blocked"); }, setItem() { throw new Error("blocked"); },
+  } });
+  await flush();
+  blocked.elements["velocity-inferno"].value = "9";
+  blocked.elements["velocity-save"].emit("click");
+  assert.match(blocked.elements["velocity-status"].textContent, /could not be saved/);
+  assert.match(blocked.elements["deals-list"].innerHTML, />HOT</);
 }
 
 async function testBrowserRefreshPreservesControlsAndPage() {
@@ -1697,6 +1756,7 @@ function testValidationHelpers() {
 }
 
 async function main() {
+  await testVelocitySettingsSaveReloadValidationAndCrossTab();
   await testSnapshotResponsePhysicalLimits();
   await testPublicationResponsePhysicalLimit();
   await testDeclaredOversizeAndCancellationFailures();

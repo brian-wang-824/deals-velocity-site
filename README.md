@@ -11,6 +11,8 @@ Anyone operating or deploying this project is responsible for authorization and 
 ## Product behavior
 
 - Deal cards show the current frontpage observation, calculated discount, vote movement, and a heat label derived from recent velocity.
+- Settings lets each browser define six increasing heat thresholds, with defaults of 2, 3, 4, 5, 6, and 7 votes gained per ten minutes from Warming through Inferno.
+- Saved thresholds apply immediately to cards and Keep Tabs, and sync to that device's Deal Bell installation when notifications are enabled and online.
 - Momentum Story derives a compact cadence chart from sixteen fixed half-hour vote buckets in the existing rolling state.
 - Keep Tabs stores up to five accountless rules in one browser and synchronizes only push-enabled rule projections when the user enables the Deal Bell.
 - Since You Were Away compares the current snapshot with the last snapshot visibly acknowledged by the same browser and reports new, heated, cooled, departed, and high-movement deals.
